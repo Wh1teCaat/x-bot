@@ -17,7 +17,7 @@ test('console expands account logs, preserves expansion on refresh, filters and 
   const bob = { ...alice, id: '2', username: 'bob', name: '<img src=x onerror="window.injected=true">', status: 'interrupted', sessions: [], stats: { ...alice.stats, following: 52, mutual: 12, queued: 0 }, checkpoints: [], nextFollowAt: null };
   const fixture = { generatedAt: now, accounts: [alice, bob], logs: [], steps: [], nextBefore: null };
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
-  let fail = false, starts = 0, batchStarts = 0;
+  let fail = false, starts = 0, batchStarts = 0, deletes = 0;
   await page.route('http://console.test/**', async route => {
     const url = new URL(route.request().url());
     if (url.pathname === '/console') return route.fulfill({ contentType: 'text/html', body: readFileSync(new URL('../src/console.html', import.meta.url), 'utf8') });
@@ -30,7 +30,7 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     }
     if (url.pathname === '/api/console/start-all') {
       assert.equal(route.request().method(), 'POST');
-      assert.deepEqual(route.request().postDataJSON(), { confirm: true });
+      assert.deepEqual(route.request().postDataJSON(), { confirm: true, copyProfile: false });
       batchStarts++;
       return route.fulfill({ status: 202, json: { message: '已启动 1 个，跳过 1 个，失败 0 个', results: [
         { username: 'alice', message: '正在运行' }, { username: 'bob', message: '长 loop 已启动' },
@@ -38,9 +38,14 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     }
     if (url.pathname === '/api/console/2/start') {
       assert.equal(route.request().method(), 'POST');
-      assert.deepEqual(route.request().postDataJSON(), { target: '@fashion', confirm: true });
+      assert.deepEqual(route.request().postDataJSON(), { target: '@fashion', confirm: true, copyProfile: true });
       starts++;
       return route.fulfill({ status: 202, json: { message: '长 loop 已启动' } });
+    }
+    if (url.pathname === '/api/console/2' && route.request().method() === 'DELETE') {
+      deletes++;
+      fixture.accounts = [alice];
+      return route.fulfill({ json: { message: '已删除 @bob' } });
     }
     if (fail) return route.fulfill({ status: 503, body: '{}' });
     assert.equal(route.request().headers()['x-local-request'], '1');
@@ -83,6 +88,8 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     await page.waitForFunction(() => document.querySelector('.logs')?.textContent?.includes('粉丝本批'));
     await page.locator('details[data-id="2"] summary').click();
     await page.locator('details[data-id="2"] button[data-action="start"]').click();
+    assert.equal(await page.locator('#start-clone').isChecked(), false);
+    await page.locator('#start-clone').check();
     await page.locator('#start-target').fill('@fashion');
     await page.locator('#start-submit').click();
     await page.locator('#start-dialog').waitFor({ state: 'hidden' });
@@ -94,6 +101,7 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     assert.equal(await page.locator('#no-results').isVisible(), true);
     await page.locator('#start-all').click();
     assert.equal(await page.locator('#start-target').isVisible(), false);
+    assert.equal(await page.locator('#start-clone').isChecked(), false);
     await page.locator('#start-submit').click();
     await page.locator('#start-dialog').waitFor({ state: 'hidden' });
     assert.equal(batchStarts, 1);
@@ -103,6 +111,45 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     fail = true; await page.locator('#refresh').click();
     await page.waitForFunction(() => document.querySelector('#notice')?.textContent?.includes('503'));
     assert.equal(await page.locator('details:visible').count(), 1);
+    fail = false;
+    Object.assign(bob, { invalid: true });
+    await page.locator('#refresh').click();
+    await page.locator('#filter').selectOption('invalid');
+    await page.getByText('已失效（封禁）').waitFor();
+    page.once('dialog', dialog => dialog.accept());
+    await page.getByRole('button', { name: '删除失效账号' }).click();
+    await page.locator('details[data-id="2"]').waitFor({ state: 'detached' });
+    assert.equal(deletes, 1);
     assert.deepEqual(errors, []);
+  } finally { await browser.close(); }
+});
+
+test('account settings look up one username and update the selected PIN', { skip: process.env.XBOT_BROWSER_TEST !== '1' }, async () => {
+  const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const browser = await chromium.launch({ headless: true, executablePath });
+  try {
+    const page = await browser.newPage();
+    const paths: string[] = [];
+    await page.route('http://console.test/**', async route => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/cookies') return route.fulfill({ contentType: 'text/html', body: readFileSync(new URL('../src/index.html', import.meta.url), 'utf8') });
+      paths.push(path);
+      if (path.endsWith('/browser-status')) return route.fulfill({ json: { user: { id: '42', username: 'Alice', name: 'Alice' }, windowStatus: 'closed', browserReady: true, hasXChatPin: false } });
+      assert.equal(path, '/api/accounts/42/xchat-pin');
+      const { pin } = route.request().postDataJSON();
+      assert.ok(pin === '0042' || pin === null);
+      return route.fulfill({ json: { hasXChatPin: pin !== null } });
+    });
+    await page.goto('http://console.test/cookies');
+    assert.deepEqual(paths, []);
+    await page.getByLabel('X 用户名').fill('@Alice');
+    await page.getByRole('button', { name: '检查浏览器状态' }).click();
+    await page.getByText('比特窗口已关闭').waitFor();
+    await page.getByLabel('XChat PIN').fill('0042');
+    await page.getByRole('button', { name: '保存 PIN', exact: true }).click();
+    await page.getByText('已保存 PIN', { exact: true }).waitFor();
+    await page.getByRole('button', { name: '移除 PIN' }).click();
+    await page.getByText('未保存 PIN', { exact: true }).waitFor();
+    assert.deepEqual(paths, ['/api/accounts/by-username/Alice/browser-status', '/api/accounts/42/xchat-pin', '/api/accounts/42/xchat-pin']);
   } finally { await browser.close(); }
 });

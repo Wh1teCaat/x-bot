@@ -4,7 +4,24 @@ import { readFileSync, existsSync, writeFileSync, renameSync, unlinkSync } from 
 import { resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { parse, stringify } from 'smol-toml';
+import { DEFAULT_FASHION_SEARCH_QUERIES } from './user-search-query.ts';
 export const configSchema: Record<string, { default: string | number | boolean; label: string; min?: number; max?: number }> = {
+  "X_API_ENABLED": {
+    "default": false,
+    "label": "启用 X API（关闭时使用浏览器操作）"
+  },
+  "X_ACCOUNT_ACTION_GAP_MIN_MS": {
+    "default": 1000,
+    "label": "账号关注、私信、发帖最小间隔（毫秒）",
+    "min": 0,
+    "max": 60000
+  },
+  "X_ACCOUNT_ACTION_GAP_MAX_MS": {
+    "default": 3000,
+    "label": "账号关注、私信、发帖最大间隔（毫秒）",
+    "min": 0,
+    "max": 60000
+  },
   "PORT": {
     "default": 3000,
     "label": "服务端口",
@@ -80,19 +97,19 @@ export const configSchema: Record<string, { default: string | number | boolean; 
     "max": 1000000000
   },
   "CLONE_TARGET_REQUIRED_POSTS": {
-    "default": 2,
+    "default": 1,
     "label": "目标符合要求的帖子数",
     "min": 1,
     "max": 3
   },
   "CLONE_TARGET_MAX_CANDIDATES": {
-    "default": 40,
-    "label": "搜索候选数量上限",
-    "min": 1,
+    "default": 0,
+    "label": "候选检查数量上限（0 表示不限）",
+    "min": 0,
     "max": 10000
   },
   "FASHION_SEARCH_QUERIES": {
-    "default": "fashion,fashion blogger,fashion influencer,ootd,street style",
+    "default": DEFAULT_FASHION_SEARCH_QUERIES.join(','),
     "label": "博主搜索关键词（逗号分隔）"
   },
   "X_BROWSER_EXECUTABLE": {
@@ -154,6 +171,7 @@ export function validateConfig(input: unknown): Record<string, string | number |
     result[key] = value;
   }
   if (Number(result.MIRROR_POST_GAP_MAX_MS) < Number(result.MIRROR_POST_GAP_MIN_MS)) throw new Error('最大发帖间隔不能小于最小间隔');
+  if (Number(result.X_ACCOUNT_ACTION_GAP_MAX_MS) < Number(result.X_ACCOUNT_ACTION_GAP_MIN_MS)) throw new Error('账号最大操作间隔不能小于最小间隔');
   return result;
 }
 export function readRuntimeConfig(path = configPath) {
@@ -175,4 +193,11 @@ export function saveRuntimeConfig(values: unknown, revision: string, path = conf
 const initial = readRuntimeConfig();
 for (const [key, value] of Object.entries(initial.values)) {
   if (process.env[key] === undefined && value !== '') process.env[key] = String(value);
+}
+
+/** Each worker fixes its provider at startup; credentials alone never enable X API. */
+export function xApiEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.X_API_ENABLED ?? 'false';
+  if (!/^(true|false|1|0)$/i.test(value)) throw new Error('X_API_ENABLED 必须为 true 或 false');
+  return /^(true|1)$/i.test(value);
 }

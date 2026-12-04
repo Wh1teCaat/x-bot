@@ -1,5 +1,7 @@
 /** 镜像核心：拉取/接收目标新帖并复制文本与图片发帖；不依赖网络与调度，便于测试。 */
+import twitterText from 'twitter-text';
 import type { MirrorStore, MirrorWatch } from '../../src/mirror-store.ts';
+import { xApiCreditsDepleted } from '../../src/x-api-circuit.ts';
 
 export type MirrorTweet = { id: string; text: string; images: string[] };
 
@@ -45,7 +47,9 @@ export function compareTweetIds(a: { id: string }, b: { id: string }): number {
 /** 去掉首尾空白并限制在 X 单条推文 280 字符内。 */
 export function normalizeText(text: unknown): string {
   if (typeof text !== "string") return "";
-  return text.trim().slice(0, 280);
+  const normalized = text.trim().normalize('NFC');
+  const { weightedLength, validRangeEnd } = twitterText.parseTweet(normalized);
+  return weightedLength > 280 ? normalized.slice(0, validRangeEnd + 1).trimEnd() : normalized;
 }
 
 /** 镜像单条推文：去重、复制文本与图片发帖、失败计数；发帖失败抛出以停止当前批次。 */
@@ -71,7 +75,7 @@ export async function mirrorTweet({ store, watch, tweet, postTweet, uploadImage,
     onPost?.(tweet.id, post.id);
     return "posted";
   } catch (error) {
-    store.recordPost(watch.targetId!, tweet.id, watch.posterId, "failed");
+    if (!xApiCreditsDepleted(error)) store.recordPost(watch.targetId!, tweet.id, watch.posterId, "failed");
     throw error;
   }
 }

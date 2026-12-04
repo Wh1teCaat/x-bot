@@ -1,4 +1,7 @@
 import '../../src/runtime-config.ts';
+import { xApiEnabled } from '../../src/runtime-config.ts';
+import { createBrowserMirrorClient } from './browser-mirror-client.ts';
+import { waitForAccountAction } from '../follow/account-outbox-lock.ts';
 import { monitorProcess } from '../../src/runtime-monitor.ts';
 /** 镜像监控入口：启动先回填目标最新 3 条（文本+图片），再优先 filtered stream 实时监听，失败回退 REST 轮询。 */
 
@@ -7,6 +10,7 @@ import { spawn } from 'node:child_process';
 import { MirrorStore } from '../../src/mirror-store.ts';
 import { compareTweetIds, createPostPacer, mirrorNewPosts, mirrorTweet, type MirrorClient, type MirrorTweet } from './mirror-core.ts';
 import { createStreamParser, type StreamTweet } from './mirror-stream.ts';
+import { X_API_CREDITS_EXIT, xApiCreditsDepleted } from '../../src/x-api-circuit.ts';
 
 const validHandle = (v: string) => /^[A-Za-z0-9_]{1,15}$/.test(v);
 const validId = (v: string) => /^\d{1,19}$/.test(v);
@@ -21,9 +25,10 @@ class LocalMirrorClient {
   accountId: string;
   constructor(accountId: string) { this.origin = origin; this.accountId = accountId; }
 
-  async request(path: string, method = 'GET', body?: unknown) {
+  async request(path: string, method = 'GET', body?: unknown, beforeSend?: () => Promise<void>) {
     const jitterMax = Math.max(0, Number(process.env.MIRROR_REQUEST_JITTER_MS ?? 800));
     if (jitterMax) await new Promise<void>((resolve) => setTimeout(resolve, 200 + Math.floor(Math.random() * jitterMax)));
+    await beforeSend?.();
     let response;
     try {
       response = await fetch(`${this.origin}${path}`, {
@@ -79,7 +84,7 @@ class LocalMirrorClient {
   }
 
   async postTweet(text: string, mediaIds: string[]): Promise<{ id: string }> {
-    const result = await this.request(`/api/accounts/${this.accountId}/tweets`, 'POST', { text, media_ids: mediaIds });
+    const result = await this.request(`/api/accounts/${this.accountId}/tweets`, 'POST', { text, media_ids: mediaIds }, () => waitForAccountAction(this.accountId));
     return { id: typeof result.data?.id === 'string' ? result.data.id : '' };
   }
 }
@@ -95,6 +100,7 @@ const store = new MirrorStore(resolve('.data', 'mirror.sqlite'));
 store.recoverStaleReplyJobs(new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString());
 let replyScheduler: ReturnType<typeof setInterval> | null = null;
 let replyChild: ReturnType<typeof spawn> | null = null;
+let browserClient: Awaited<ReturnType<typeof createBrowserMirrorClient>> | undefined;
 const sleep = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
 
 try {
@@ -116,14 +122,17 @@ try {
   const telemetry = monitorProcess(posterId, 'mirror');
   telemetry.stage('准备镜像监听');
 
-  const accounts = await new LocalMirrorClient(posterId).request('/api/accounts');
-  const account = (accounts.accounts || []).find((a: { user?: { id?: string } }) => a.user?.id === posterId);
-  if (!account) throw new Error(`未找到授权账号 ${posterId}，请先在 ${origin} 完成 X 授权`);
-  const scope = (account.scope || '').split(/\s+/);
-  if (!scope.includes('tweet.write') || !scope.includes('media.write')) throw new Error('发帖账号缺少 tweet.write / media.write 权限，请重新授权');
+  if (xApiEnabled()) {
+    const accounts = await new LocalMirrorClient(posterId).request('/api/accounts');
+    const account = (accounts.accounts || []).find((a: { user?: { id?: string } }) => a.user?.id === posterId);
+    if (!account) throw new Error(`未找到授权账号 ${posterId}，请先在 ${origin} 完成 X 授权`);
+    const scope = (account.scope || '').split(/\s+/);
+    if (!scope.includes('tweet.write') || !scope.includes('media.write')) throw new Error('发帖账号缺少 tweet.write / media.write 权限，请重新授权');
+  }
 
   telemetry.stage('监听目标帖子', 'waiting');
-  const client = new LocalMirrorClient(posterId);
+  const client = xApiEnabled() ? new LocalMirrorClient(posterId) : (browserClient = await createBrowserMirrorClient(posterId));
+  console.log(`镜像执行方式：${xApiEnabled() ? 'X API' : 'Playwright'}`);
   const targetId = await client.lookup(targetUsername);
   store.registerWatch({ targetUsername, targetId, posterId });
   console.log(`已注册镜像监控：目标 @${targetUsername}（${targetId}）-> 发帖账号 ${posterId}。`);
@@ -153,11 +162,11 @@ try {
   const rateLimited = (error: unknown) => {
     const status = (error as { status?: number })?.status;
     const message = error instanceof Error ? error.message : String(error);
-    return status === 429 || /429|rate.?limit/i.test(message);
+    return status === 429 || /\bHTTP\s+429\b|\brate[ -]limit(?:ed)?\b/i.test(message.split('\n')[0]);
   };
   const onPost = (tweetId: string, postedId: string) => {
     console.log(`复制发帖 ${tweetId} -> ${postedId}`);
-    const watch = store.getWatch(targetUsername);
+    const watch = store.getWatch(posterId, targetId);
     if (!watch?.targetId) return;
     const dueAt = Date.now() + replyDelayMs;
     store.enqueueReplyJob({
@@ -173,13 +182,14 @@ try {
 
   /** 镜像一条推文（文本+图片）；单条失败只记录，不中断监听。 */
   async function mirrorOne(tweet: MirrorTweet) {
-    const watch = store.getWatch(targetUsername);
+    const watch = store.getWatch(posterId, targetId);
     if (!watch) return;
     telemetry.stage(`镜像帖子 ${tweet.id}`);
     try {
       const outcome = await mirrorTweet({ store, watch, tweet, postTweet: (t, m) => client.postTweet(t, m), uploadImage: (u) => client.uploadImage(u), onPost, beforePost });
-      if (outcome === 'posted') { store.setSinceId(targetUsername, tweet.id); console.log(`已镜像 @${targetUsername} 的推文 ${tweet.id}`); }
+      if (outcome === 'posted') { store.setSinceId(posterId, targetId, tweet.id); console.log(`已镜像 @${targetUsername} 的推文 ${tweet.id}`); }
     } catch (error) {
+      if (xApiCreditsDepleted(error)) throw error;
       if (rateLimited(error)) cooldownUntil = Date.now() + 15 * 60 * 1000;
       console.error(`镜像 ${tweet.id} 失败：${error instanceof Error ? error.message : String(error)}`);
       telemetry.endStep('failed');
@@ -188,7 +198,7 @@ try {
 
   /** 启动回填：复制目标最新 3 条帖子（文本+图片）。 */
   async function backfill() {
-    const watch = store.getWatch(targetUsername);
+    const watch = store.getWatch(posterId, targetId);
     if (!watch || !watch.targetId) return;
     telemetry.stage('回填最近帖子');
     const mirrorClient: MirrorClient = {
@@ -198,9 +208,10 @@ try {
     };
     try {
       const result = await mirrorNewPosts({ store, watch, client: mirrorClient, onPost, limit: 3, beforePost });
-      if (result.newestId && result.newestId !== watch.sinceId) store.setSinceId(targetUsername, result.newestId);
+      if (result.newestId && result.newestId !== watch.sinceId) store.setSinceId(posterId, targetId, result.newestId);
       console.log(`启动回填完成：复制 ${result.posted} 条，跳过 ${result.skipped} 条。`);
     } catch (error) {
+      if (xApiCreditsDepleted(error)) throw error;
       console.error(`启动回填失败（继续监听）：${error instanceof Error ? error.message : String(error)}`);
       telemetry.endStep('failed');
     } finally { telemetry.stage('监听目标帖子', 'waiting'); }
@@ -222,6 +233,7 @@ try {
       if (!response.ok || !response.body) {
         const detail = await response.text().catch(() => '');
         const reason = detail ? `：${detail.replace(/\s+/g, ' ').slice(0, 300)}` : '';
+        if (response.status === 402) throw Object.assign(new Error('X 推文流 API 额度不足（HTTP 402）'), { status: 402 });
         // 订阅/规则刚变更时 X 会返回 503 provisioning，等它生效后继续用流，不要立刻降级。
         if (response.status === 503 && /provision|subscription/i.test(detail)) {
           console.error(`filtered stream 正在生效（HTTP 503）${reason}，60 秒后重试。`);
@@ -258,7 +270,11 @@ try {
             await mirrorOne({ id: raw.id, text: raw.text, images });
           }
         }
-      } catch {}
+      } catch (error) {
+        if (xApiCreditsDepleted(error)) throw error;
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
       console.log('流连接断开，稍后重连……');
       await sleep(Math.min(intervalMs, 5000));
     }
@@ -276,14 +292,15 @@ try {
       const now = Date.now();
       if (now < cooldownUntil) { await sleep(Math.min(cooldownUntil - now, 1000)); continue; }
       try {
-        const watch = store.getWatch(targetUsername);
+        const watch = store.getWatch(posterId, targetId);
         if (!watch) throw new Error('监控已被移除');
         const result = await mirrorNewPosts({ store, watch, client: mirrorClient, onPost, beforePost });
-        if (result.newestId && result.newestId !== watch.sinceId) store.setSinceId(targetUsername, result.newestId);
+        if (result.newestId && result.newestId !== watch.sinceId) store.setSinceId(posterId, targetId, result.newestId);
         if (result.posted) console.log(`已同步 ${result.posted} 条新帖；跳过 ${result.skipped} 条。`);
         if (once) break;
         await sleep(nextPollDelay());
       } catch (error) {
+        if (xApiCreditsDepleted(error)) throw error;
         if (rateLimited(error)) { cooldownUntil = Date.now() + 15 * 60 * 1000; console.error(`触发限流，冷却 15 分钟后重试：${error instanceof Error ? error.message : String(error)}`); }
         else console.error(`同步失败，稍后重试：${error instanceof Error ? error.message : String(error)}`);
         if (once) break;
@@ -332,8 +349,8 @@ try {
     await pollingLoop();
   } else {
     await backfill();
-    if (forcePoll) {
-      console.log('已强制使用 REST 轮询。');
+    if (forcePoll || !xApiEnabled()) {
+      console.log(xApiEnabled() ? '已强制使用 REST 轮询。' : '使用浏览器定时读取目标主页。');
       await pollingLoop();
     } else {
       const usedStream = await streamLoop();
@@ -342,8 +359,8 @@ try {
   }
 } catch (error) {
   console.error(`镜像监控停止：${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
+  process.exitCode = xApiCreditsDepleted(error) ? X_API_CREDITS_EXIT : 1;
 } finally {
   if (replyScheduler) clearInterval(replyScheduler);
-  store.close();
+  try { await browserClient?.close(); } finally { store.close(); }
 }

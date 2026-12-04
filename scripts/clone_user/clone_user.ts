@@ -1,4 +1,7 @@
+import { getTaskPage } from '../browser/task-pages.ts';
 import '../../src/runtime-config.ts';
+import { xApiEnabled } from '../../src/runtime-config.ts';
+import { readBrowserProfile } from '../browser/browser-profile.ts';
 import { monitorProcess } from '../../src/runtime-monitor.ts';
 /** 独立运行：复制用户资料到当前手动登录的 X 账号。 */
 import { chromium, type Page, type Locator } from 'playwright';
@@ -6,22 +9,27 @@ import { mkdir, open, unlink, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
-import { originalAvatarUrl, originalBannerUrl, parseHandle } from './core.ts';
-import { chooseFirstSuggestion } from './suggestions.ts';
-import { actionDelay } from '../browser/action-delay.ts';
+import { assertBioLinksIntact, originalAvatarUrl, originalBannerUrl, parseHandle } from './core.ts';
+import { actionDelay, pageAction } from '../browser/action-delay.ts';
 import { loadCookieJar, findCookieFile } from '../browser/cookies.ts';
 import { fingerprintFor } from '../browser/fingerprint.ts';
 import { AccountStore } from '../../src/account-store.ts';
 import { XPageCircuit } from '../browser/x-page-circuit.ts';
+import { xPageScope } from '../browser/x-page-scope.ts';
 import { acquireBrowserSlot } from '../browser/browser-slots.ts';
 import { getBitBinding, setBitPreferredWindow } from '../browser/bitbrowser-binding.ts';
 import { BitBrowserClient } from '../browser/bitbrowser-client.ts';
+import { connectBitBrowserCDP } from '../browser/browser-connection.ts';
+import { closeBitBrowserWindow } from '../browser/bitbrowser-pool-state.ts';
 import { downloadExtension } from '../browser/download-extension.ts';
 import { COMMENTCRATE_EXTENSION_ID } from '../browser/extension-packages.ts';
 import { EXPORTER24_EXTENSION_ID } from '../browser/exporter24.ts';
 import { prepareInstrumentedExporter } from '../browser/exporter-instrumentation.ts';
 import { acquireBitWindow } from '../browser/bitbrowser-window-lease.ts';
 import { prepareBitWindowAccount, saveBitWindowAccount } from '../browser/bitbrowser-window-state.ts';
+import { checkBrowserAccount, requireActiveAccount } from '../account/account-status.ts';
+import { readBrowserAccountPath } from '../account/account-readiness.ts';
+import { LocalFollowClient } from '../follow/api-follow.ts';
 
 const telemetry = monitorProcess(process.env.X_RUNTIME_ACCOUNT_ID, 'clone');
 telemetry.stage('复制目标账号资料');
@@ -66,8 +74,7 @@ async function cleanBrowser() {
     bitStateReady = false;
     try { await saveBitWindowAccount(context, bitWindow, process.env.X_RUNTIME_ACCOUNT_ID); } catch (error) { console.error(`保存 exporter 历史失败：${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; }
   }
-  if (bitClient && bitWindow) await bitClient.close(bitWindow).catch(() => { console.error('比特窗口关闭失败，请在比特浏览器检查'); process.exitCode = 1; });
-  await bitBrowser?.close().catch(() => {});
+  if (bitClient && bitWindow) await closeBitBrowserWindow(bitClient, bitWindow, bitBrowser).catch(error => { console.error(error.message); process.exitCode = 1; });
   if (!bitClient) await context?.close().catch(() => {});
   await bitLease?.release(); bitLease = undefined;
   for (const path of accountLocks.splice(0).reverse()) await unlink(path).catch(() => {});
@@ -89,8 +96,8 @@ async function pause(prompt: string) {
   await input.question(prompt);
 }
 async function currentHandle(page: Page): Promise<string> {
-  const href = await page.getByTestId('AppTabBar_Profile_Link').getAttribute('href', { timeout: 15000 });
-  if (!href || !/^\/[A-Za-z0-9_]{1,15}$/.test(href)) throw new Error('未检测到已登录的 X 账号');
+  const href = await readBrowserAccountPath(page);
+  if (!href) throw new Error('未检测到已登录的 X 账号');
   return href.slice(1);
 }
 /** 读取真实简介：取 UserDescription 的第一个 span，剔除职业账号的 Creator 链接与分类，并限制在 160 字内。 */
@@ -98,7 +105,7 @@ async function currentHandle(page: Page): Promise<string> {
 async function readBio(page: Page): Promise<string> {
   const showOriginal = page.getByText(/Show original/i).first();
   if (await showOriginal.isVisible().catch(() => false)) {
-    await showOriginal.click().catch(() => {});
+    await pageAction(() => showOriginal.click(), page).catch(() => {});
     await page.waitForTimeout(500);
   }
   return page.evaluate(() => {
@@ -115,13 +122,13 @@ async function readBio(page: Page): Promise<string> {
 const normalizeText = (s: string) => s.replace(/\s+/g, ' ').trim();
 /** 拟人化输入：先聚焦清空，再按词语逐字输入，词间随机停顿。 */
 async function typeHuman(page: Page, locator: Locator, text: string) {
-  await locator.click();
-  await locator.fill('');
+  await pageAction(() => locator.click(), page);
+  await pageAction(() => locator.fill(''), page);
   const words = text.replace(/\s+/g, ' ').trim().split(' ');
   for (let i = 0; i < words.length; i++) {
-    await locator.pressSequentially(words[i], { delay: 40 + Math.floor(Math.random() * 120) });
+    await pageAction(() => locator.pressSequentially(words[i], { delay: 40 + Math.floor(Math.random() * 120) }), page);
     if (i < words.length - 1) {
-      await locator.pressSequentially(' ', { delay: 60 });
+      await pageAction(() => locator.pressSequentially(' ', { delay: 60 }), page);
       await page.waitForTimeout(150 + Math.floor(Math.random() * 650));
     }
   }
@@ -132,7 +139,7 @@ async function applyCrop(page: Page, label: string, required = true): Promise<bo
   for (let attempt = 0; attempt < 20; attempt++) {
     for (let index = await buttons.count() - 1; index >= 0; index--) {
       if (await buttons.nth(index).isVisible().catch(() => false)) {
-        await buttons.nth(index).click();
+        await pageAction(() => buttons.nth(index).click(), page);
         return true;
       }
     }
@@ -142,16 +149,10 @@ async function applyCrop(page: Page, label: string, required = true): Promise<bo
   return false;
 }
 
-async function firstVisible(page: Page, selectors: string[]) {
-  await page.locator(selectors.map(selector => `${selector}:visible`).join(', ')).first().waitFor({ state: 'visible', timeout: 15000 });
-  for (const selector of selectors) {
-    const candidate = page.locator(selector).first();
-    if (await candidate.isVisible().catch(() => false)) return candidate;
-  }
-  throw new Error(`找不到页面控件：${selectors.join(' / ')}；X 页面可能已改版`);
-}
+
 try {
   const accountId = process.env.X_RUNTIME_ACCOUNT_ID;
+  if (accountId) await checkBrowserAccount(accountId);
   const binding = accountId ? await getBitBinding(accountId) : null;
   if (binding) {
     const root = resolve('.data/browser-profiles'); await mkdir(root, { recursive: true, mode: 0o700 });
@@ -159,7 +160,7 @@ try {
     await acquireAccountLock(resolve(root, `${accountId}-follow.lock`));
   }
   releaseBrowserSlot = await acquireBrowserSlot(process.env.X_RUNTIME_ACCOUNT_ID || profileName, { onWait: () => console.log('五个浏览器槽位均忙，等待空闲槽位。') });
-  xCircuit = new XPageCircuit();
+  xCircuit = new XPageCircuit(xPageScope(accountId, `profile:${profileName}`));
   xCircuit.guard();
   cookiePath = await findCookieFile(process.env.X_RUNTIME_ACCOUNT_ID, cookiePath);
   if (binding) {
@@ -167,10 +168,10 @@ try {
     await bitClient.health();
     bitLease = await acquireBitWindow(accountId!, binding.windowId, binding.apiUrl, { onWait: () => console.log('比特窗口均在使用，等待空闲。') });
     const selected = bitLease.windowId;
-    if (!await bitClient.isolated(selected)) throw new Error('比特窗口的数据同步未关闭');
     if (await bitClient.isOpen(selected)) throw new Error('比特窗口正在使用，请先关闭');
     const crate = await downloadExtension(COMMENTCRATE_EXTENSION_ID);
     const exporter = await prepareInstrumentedExporter(await downloadExtension(EXPORTER24_EXTENSION_ID));
+    requireActiveAccount(accountId!);
     let opened: Awaited<ReturnType<BitBrowserClient['open']>>;
     try { opened = await bitClient.open(selected, [crate, exporter]); bitWindow = selected; }
     catch (error) {
@@ -178,7 +179,7 @@ try {
       catch { console.warn('未能确认或关闭启动失败的比特窗口，下次分配时会避开仍在运行的窗口。'); }
       throw error;
     }
-    bitBrowser = await chromium.connectOverCDP(opened.ws, { timeout: 30000 });
+    bitBrowser = await connectBitBrowserCDP(opened.ws);
     context = bitBrowser.contexts()[0];
     if (!context) throw new Error('比特窗口没有浏览器上下文');
     if (!cookiePath) throw new Error('账号尚未导入 X Cookie');
@@ -196,15 +197,15 @@ try {
     locale: fp.locale, timezoneId: fp.timezoneId, viewport: fp.viewport, screen: fp.screen, colorScheme: fp.colorScheme,
     extraHTTPHeaders: { 'Accept-Language': fp.acceptLanguage } });
   }
-  xCircuit.attach(context);
   if (cookiePath) {
     const jar = await loadCookieJar(resolve(cookiePath));
     for (const warning of jar.warnings) console.warn(warning);
     await context.addCookies(jar.cookies);
     console.log(`已注入 ${jar.cookies.length} 个 cookie。`);
   }
-  const page = context.pages()[0] || await context.newPage();
-  await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' });
+  const page = await getTaskPage(context, 'main');
+  xCircuit.attach(page, 'clone');
+  await pageAction(() => page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' }), page);
   let owner = await currentHandle(page).catch(() => null);
   if (!owner) {
     await pause('请在浏览器登录要修改的子账号，完成后回到终端按 Enter：');
@@ -217,13 +218,32 @@ try {
     throw new Error('Cookie 或浏览器登录账号与本次运行账号不一致，已停止复制资料');
   }
   if (binding && bitWindow && bitWindow !== binding.windowId) await setBitPreferredWindow(accountId!, binding, bitWindow, false);
-  if (accountStore.getByUsername(owner)?.cloned && !dryRun && !updateOnly) {
+  const ownerRecord = expectedAccount ?? accountStore.getByUsername(owner);
+  if (ownerRecord?.cloned && !dryRun && !updateOnly) {
     console.log(`账号 @${owner} 已克隆，跳过。`);
     input.close();
     await cleanBrowser();
     accountStore.close();
     process.exit(0);
   }
+  let childId: number | undefined;
+  if (!dryRun) {
+    childId = (ownerRecord ?? accountStore.upsert({ username: owner })).id;
+    const reserved = accountStore.getCloneTarget(childId);
+    const targetHandle = target.toLowerCase();
+    const reservedId = reserved?.username.toLowerCase() === targetHandle ? reserved.id : null;
+    const completedId = ownerRecord?.copiedFromUsername?.toLowerCase() === targetHandle ? ownerRecord.copiedFromUuid : null;
+    let targetId = reservedId ?? completedId;
+    if (!targetId && expectedAccount?.uuid) {
+      targetId = xApiEnabled()
+        ? (await new LocalFollowClient().lookup(expectedAccount.uuid, [{ username: target }]))[targetHandle]
+        : (await readBrowserProfile(page, owner, target)).id;
+      if (!targetId) throw new Error(`无法核对博主 @${target} 的数字 ID`);
+    }
+    if (!accountStore.reserveCloneTarget(childId, { id: targetId, username: target }))
+      throw new Error(`目标 @${target} 已有子账号，或当前子账号已分配其他目标`);
+  }
+  await actionDelay(page);
   xCircuit.guard(); await page.goto(`https://x.com/${target}`, { waitUntil: 'domcontentloaded' });
   const heading = page.getByTestId('UserName').first();
   await heading.waitFor({ state: 'visible', timeout: 20000 });
@@ -232,6 +252,7 @@ try {
   const name = lines[0];
   if (!name || name.startsWith('@')) throw new Error('无法准确读取目标显示名称');
   const description = await readBio(page);
+  if (!dryRun) assertBioLinksIntact(description);
   const avatar = page.locator('main img[src*="pbs.twimg.com/profile_images/"]').first();
   await avatar.waitFor({ state: 'visible', timeout: 15000 });
   const avatarSrc = await avatar.getAttribute('src');
@@ -268,12 +289,11 @@ try {
   console.log('正在自动复制头像、显示名称和简介。');
   // 资料页上的“Edit profile”按钮会把未完成引导的账号带进 /i/flow/setup_profile，
   // 该引导流程依赖 api.x.com 的跨域请求；设置页提供同一套字段并提交到站内接口。
+  await actionDelay(page);
   xCircuit.guard(); await page.goto('https://x.com/settings/profile', { waitUntil: 'domcontentloaded' });
   const nameField = page.locator('input[name="displayName"]');
   await nameField.waitFor({ state: 'visible', timeout: 20000 });
-  await actionDelay(page);
   await typeHuman(page, nameField, name);
-  await actionDelay(page);
   await typeHuman(page, page.locator('textarea[name="description"]'), description);
   const beforeAvatar = await page.locator('img[src*="pbs.twimg.com/profile_images/"]').first().getAttribute('src').catch(() => null);
   const beforeBanner = await page.locator('img[src*="pbs.twimg.com/profile_banners/"]').first().getAttribute('src').catch(() => null);
@@ -284,6 +304,8 @@ try {
     page.waitForEvent('filechooser', { timeout: 15000 }),
     page.getByRole('button', { name: /avatar photo|头像照片/i }).first().click({ timeout: 15000 }),
   ]);
+  await actionDelay(page);
+  xCircuit.guard();
   await chooser.setFiles({ name: `avatar.${type === 'image/png' ? 'png' : type === 'image/webp' ? 'webp' : 'jpg'}`, mimeType: type, buffer: image });
   // 头像由 X 异步上传；保存后等 update_profile_image 返回，避免离开页面时中断上传。
   const avatarUpdate = page.waitForResponse(response => response.url().includes('/account/update_profile_image.json'), { timeout: 40000 }).catch(() => null);
@@ -297,6 +319,8 @@ try {
       page.waitForEvent('filechooser', { timeout: 15000 }),
       page.getByRole('button', { name: /banner photo|banner|横幅/i }).first().click({ timeout: 15000 }),
     ]);
+    await actionDelay(page);
+    xCircuit.guard();
     await bannerChooser.setFiles({
       name: `banner.${bannerType === 'image/png' ? 'png' : bannerType === 'image/webp' ? 'webp' : 'jpg'}`,
       mimeType: bannerType,
@@ -320,57 +344,24 @@ try {
   await page.waitForTimeout(2000);
   telemetry.stage('核对资料保存结果');
   console.log('资料保存请求已提交，正在检查结果……');
+  await actionDelay(page);
   xCircuit.guard(); await page.goto(`https://x.com/${owner}`, { waitUntil: 'domcontentloaded' });
   const ownLines = (await page.getByTestId('UserName').first().innerText({ timeout: 15000 })).split('\n').map(x => x.trim()).filter(Boolean);
+  if (!ownLines.some(line => line.toLowerCase() === `@${owner.toLowerCase()}`)) {
+    throw new Error('保存后未能核对资料页用户名，无法确认修改结果');
+  }
   const ownBio = await readBio(page);
-  if (normalizeText(ownLines[0]) !== normalizeText(name) || normalizeText(ownBio) !== normalizeText(description)) throw new Error('名称或简介未通过保存后核对，请在浏览器检查；头像也需人工确认');
+  const mismatches: string[] = [];
+  if (normalizeText(ownLines[0]) !== normalizeText(name)) mismatches.push('显示名称');
+  if (normalizeText(ownBio) !== normalizeText(description)) mismatches.push('简介');
+  if (mismatches.length) throw new Error(`保存后主页回读不一致：${mismatches.join('、')}。尚未核对图片，未标记 clone 完成。`);
   const ownAvatar = await page.locator('main img[src*="pbs.twimg.com/profile_images/"]').first().getAttribute('src', { timeout: 15000 }).catch(() => null);
   if (!ownAvatar || ownAvatar === beforeAvatar) throw new Error('头像未通过保存后核对，请在浏览器检查');
   const ownBanner = await page.locator('main img[src*="pbs.twimg.com/profile_banners/"]').first().getAttribute('src', { timeout: 15000 }).catch(() => null);
   if (bannerImage && (!ownBanner || ownBanner === beforeBanner)) throw new Error('横幅未通过保存后核对，请在浏览器检查');
   console.log('名称、简介、头像和横幅已核对。');
-  if (updateOnly) {
-    console.log('资料已更新；--update 不修改用户名。');
-  } else {
-  xCircuit.guard(); await page.goto('https://x.com/settings/screen_name', { waitUntil: 'domcontentloaded' });
-  const field = await firstVisible(page, ['input[name="typedScreenName"]', 'input[autocomplete="username"]', 'input[name="screen_name"]', 'input[name="username"]', 'input[data-testid="ocfEnterTextTextInput"]']);
-  // 输入被占用的目标用户名，让 X 显示自己的用户名建议；改名是高风险步骤，多停一会再拟人化输入。
-  await page.waitForTimeout(1000 + Math.floor(Math.random() * 2000));
-  await typeHuman(page, field, target);
-  const suggestion = await chooseFirstSuggestion(page, target, owner);
-  const selected = (await field.inputValue()).replace(/^@/, '');
-  if (selected.toLowerCase() !== suggestion.toLowerCase()) throw new Error(`无法确认已选中建议 @${suggestion}，未保存用户名`);
-  const saveUsername = await firstVisible(page, ['[data-testid="settingsDetailSave"]', '[data-testid="save"]']);
-  for (let attempt = 0; attempt < 20 && !await saveUsername.isEnabled(); attempt++) await page.waitForTimeout(500);
-  if (!await saveUsername.isEnabled()) throw new Error('用户名保存按钮不可用，未提交修改');
-  telemetry.stage('保存并核对用户名');
-  console.log(`正在保存 X 推荐的第一个用户名：@${suggestion}`);
-  await page.waitForTimeout(1000 + Math.floor(Math.random() * 2000));
-  xCircuit.guard(); await saveUsername.click();
-  // 保存成功后设置页会回到 /settings/account；用户名生效可能有延迟，轮询核对。
-  await page.waitForURL(/\/settings\/account/, { timeout: 10000 }).catch(() => {});
-  let actual = '';
-  for (let attempt = 0; attempt < 12; attempt++) {
-    xCircuit.guard();
-    await page.waitForTimeout(1200);
-    await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded' }).catch(() => {});
-    actual = await currentHandle(page).catch(() => '');
-    if (actual.toLowerCase() === suggestion.toLowerCase()) break;
-  }
-  if (actual.toLowerCase() !== suggestion.toLowerCase()) throw new Error(`无法确认用户名是否修改成功，当前显示 ${actual ? `@${actual}` : '未知'}；请人工检查`);
-  console.log(`用户名已修改并核对：@${actual}`);
-  // 优先按授权行（旧用户名）找到已有 uuid，把 clone 结果合进同一行，避免令牌与 clone 信息分到两行。
-  const authorized = accountStore.getByUsername(owner);
-  accountStore.upsert({
-    uuid: authorized?.uuid ?? null,
-    username: actual,
-    cloned: true,
-    copiedFromUuid: null,
-    copiedFromUsername: target,
-    copiedFromName: name,
-    copiedAt: new Date().toISOString(),
-  });
-  }
+  if (!updateOnly) accountStore.completeClone(childId!, { name });
+  console.log('资料复制完成。');
 
 } catch (error) {
   console.error(`停止：${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1;

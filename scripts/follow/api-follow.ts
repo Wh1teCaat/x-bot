@@ -11,6 +11,13 @@ export type FollowProgress = { matched: FollowRecord[]; unresolved: string[]; pr
 type FollowResponse = { data?: { following?: boolean; pending_follow?: boolean }; errors?: unknown[]; cached?: boolean };
 type FollowClient = { follow: (accountId: string, targetId: string) => Promise<FollowResponse> };
 
+export function followApiUnavailable(error: unknown, readOnly = false): boolean {
+  const failure = error as { status?: number; code?: string } | null;
+  if (!failure || failure.code === 'account_suspended' || failure.status === 429) return false;
+  return failure.code === 'follow_api_unavailable' || failure.code === 'local_service_offline' ||
+    failure.status === 402 || Boolean(readOnly && (failure.code === 'local_read_unavailable' || [401, 403, 502, 503, 504].includes(failure.status)));
+}
+
 /** 封装仅连接本机授权服务的关注客户端。 */
 export class LocalFollowClient {
   origin: string;
@@ -26,11 +33,17 @@ export class LocalFollowClient {
   async request(path, method = 'GET') {
     let response;
     try { response = await this.fetch(`${this.origin}${path}`, { method, headers: { 'X-Local-Request': '1', ...(method === 'POST' ? { Origin: this.origin } : {}) }, signal: AbortSignal.timeout(20000) }); }
-    catch { throw new Error('无法连接本地授权服务，请先运行 npm start；如关注请求已发出，请核实结果'); }
+    catch (error) {
+      const failure = new Error('无法连接本地授权服务；如关注请求已发出，请核实结果', { cause: error });
+      if (error.cause?.code === 'ECONNREFUSED') Object.assign(failure, { code: 'local_service_offline' });
+      else if (method === 'GET') Object.assign(failure, { code: 'local_read_unavailable' });
+      throw failure;
+    }
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const error = new Error(body.error || `本地服务错误 (${response.status})`) as Error & { status: number; retryAfter: string | null };
-      error.status = response.status; error.retryAfter = response.headers.get('retry-after'); throw error;
+      throw Object.assign(new Error(body.error || `本地服务错误 (${response.status})`), {
+        status: response.status, code: body.code, retryAfter: response.headers.get('retry-after'),
+      });
     }
     return body;
   }
@@ -45,25 +58,37 @@ export class LocalFollowClient {
   }
   /** 分批解析候选用户名并返回数字 ID 映射，拒绝不符合预期的身份响应。 */
   async lookup(accountId: string, candidates: FollowCandidate[]): Promise<Record<string, string>> {
-    const result: Record<string, string> = {};
+    const result: Record<string, string> = Object.create(null);
     for (let i = 0; i < candidates.length; i += 100) {
       const names = candidates.slice(i, i + 100).map(c => c.username);
-      if (names.some(name => !validName(name))) throw new Error('候选用户名无效');
-      await this.sleep(Math.floor(this.random() * 1001));
-      const response = await this.request(`/api/accounts/${accountId}/users/by?${new URLSearchParams({ usernames: names.join(',') })}`);
-      if (!Array.isArray(response.data) && !Array.isArray(response.errors)) throw new Error('用户查询结果不完整');
-      const wanted = new Set(names.map(n => n.toLowerCase()));
-      for (const user of response.data || []) {
-        if (!validId(user.id) || !validName(user.username) || !wanted.has(user.username.toLowerCase())) throw new Error('用户查询返回无效身份');
-        result[user.username.toLowerCase()] = user.id;
-      }
+      for (const user of await this.lookupBatch(accountId, names)) result[user.username.toLowerCase()] = user.id;
     }
-    return result;
+    return { ...result };
   }
+
+  /** Queries one batch so callers can save progress before requesting the next batch. */
+  async lookupBatch(accountId: string, names: string[], publicMetrics = false): Promise<Array<{
+    id: string; username: string; public_metrics?: { followers_count?: number; following_count?: number };
+  }>> {
+    if (!validId(accountId) || !names.length || names.length > 100 || names.some(name => !validName(name))) throw new Error('账号或候选用户名无效');
+    await this.sleep(Math.floor(this.random() * 1001));
+    const params = new URLSearchParams({ usernames: names.join(',') });
+    if (publicMetrics) params.set('user.fields', 'public_metrics');
+    const response = await this.request(`/api/accounts/${accountId}/users/by?${params}`);
+    if (!Array.isArray(response.data) && !Array.isArray(response.errors)) throw new Error('用户查询结果不完整');
+    const wanted = new Set(names.map(name => name.toLowerCase()));
+    const users = Array.isArray(response.data) ? response.data : [];
+    for (const user of users) {
+      if (!validId(user?.id) || !validName(user?.username) || !wanted.has(user.username.toLowerCase())) throw new Error('用户查询返回无效身份');
+    }
+    return users;
+  }
+
   /** 向本地服务提交一个目标用户的关注请求。 */
-  async follow(accountId, targetId) {
+  async follow(accountId, targetId, beforeSend: () => Promise<void> = async () => {}) {
     if (!validId(accountId) || !validId(targetId)) throw new Error('账号 ID 无效');
     await this.sleep(Math.floor(this.random() * 1001));
+    await beforeSend();
     return this.request(`/api/accounts/${accountId}/users/${targetId}/follow`, 'POST');
   }
 }

@@ -18,8 +18,10 @@ function failureDetail(error: any): string {
 }
 
 /** 账号和对话隔离；入站消息、欢迎与超时跟进共享队列。 */
-export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmClient, 'send'>; dataDir?: string; createReader?: typeof createXChatReader; followUpMs?: number; now?: () => number; requireConnection?: boolean }) {
+export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmClient, 'send'>; dataDir?: string; createReader?: typeof createXChatReader; followUpMs?: number; now?: () => number; requireConnection?: boolean; accountId?: string; llmWelcome?: boolean }) {
   const dir = opts.dataDir || '.data', now = opts.now || Date.now, delayMs = opts.followUpMs ?? 5 * 60_000;
+  const scope = opts.accountId ? ' AND account_id=?' : '';
+  const scopeArgs = opts.accountId ? [opts.accountId] : [];
   const db = new DatabaseSync(`${dir}/customer-service.sqlite`);
   db.exec(`PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS messages (
@@ -73,7 +75,7 @@ export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmCl
     if (timer) clearTimeout(timer);
     timer = undefined;
     if (stopped || !connected || !monitoringStarted) return;
-    const pending = db.prepare("SELECT account_id,peer_id,due_at FROM customer_followups WHERE state='pending' ORDER BY due_at").all() as Array<{account_id: string; peer_id: string; due_at: number}>;
+    const pending = db.prepare(`SELECT account_id,peer_id,due_at FROM customer_followups WHERE state='pending'${scope} ORDER BY due_at`).all(...scopeArgs) as Array<{account_id: string; peer_id: string; due_at: number}>;
     const next = pending.find(row => !queuedFollowups.has(`${row.account_id}:${row.peer_id}`));
     if (!next) return;
     timer = setTimeout(() => { timer = undefined; enqueueDueFollowups(); }, Math.max(0, Math.min(2_147_483_647, Number(next.due_at) - now())));
@@ -81,7 +83,7 @@ export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmCl
   }
   function enqueueDueFollowups() {
     if (stopped || !connected || !monitoringStarted) return;
-    const due = db.prepare("SELECT account_id,peer_id,anchor_id FROM customer_followups WHERE state='pending' AND due_at<=? ORDER BY due_at").all(now()) as Array<{account_id: string; peer_id: string; anchor_id: number}>;
+    const due = db.prepare(`SELECT account_id,peer_id,anchor_id FROM customer_followups WHERE state='pending' AND due_at<=?${scope} ORDER BY due_at`).all(now(), ...scopeArgs) as Array<{account_id: string; peer_id: string; anchor_id: number}>;
     for (const row of due) {
       const key = `${row.account_id}:${row.peer_id}`;
       if (queuedFollowups.has(key)) continue;
@@ -111,7 +113,7 @@ export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmCl
     armTimer();
   }
   // 旧版本在每次回复后都会设置计时器；只保留第一条欢迎之后的待发引导。
-  const oldPending = db.prepare("SELECT account_id,peer_id,anchor_id FROM customer_followups WHERE state='pending'").all() as Array<{account_id: string; peer_id: string; anchor_id: number}>;
+  const oldPending = db.prepare(`SELECT account_id,peer_id,anchor_id FROM customer_followups WHERE state='pending'${scope}`).all(...scopeArgs) as Array<{account_id: string; peer_id: string; anchor_id: number}>;
   for (const item of oldPending) {
     const first = db.prepare("SELECT id FROM messages WHERE account_id=? AND peer_id=? AND role='assistant' AND state='sent' ORDER BY id LIMIT 1").get(item.account_id, item.peer_id) as { id: number } | undefined;
     const welcome = db.prepare("SELECT 1 FROM welcomes WHERE account_id=? AND peer_id=? AND state='sent'").get(item.account_id, item.peer_id);
@@ -124,7 +126,7 @@ export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmCl
   function startFollowupMonitoring() {
     if (monitoringStarted) return;
     // 事件流不补漏：进程关闭期间是否收到回复无法判断，保留待人工检查。
-    const changed = db.prepare("UPDATE customer_followups SET state='unverified' WHERE state='pending'").run();
+    const changed = db.prepare(`UPDATE customer_followups SET state='unverified' WHERE state='pending'${scope}`).run(...scopeArgs);
     if (changed.changes) console.warn(`有 ${changed.changes} 条超时跟进因离线无法确认回复，已暂停发送。`);
     monitoringStarted = true;
     armTimer();
@@ -132,7 +134,7 @@ export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmCl
   function setConnection(isConnected: boolean) {
     if (!opts.requireConnection || stopped) return;
     if (connected && !isConnected) {
-      const changed = db.prepare("UPDATE customer_followups SET state='unverified' WHERE state='pending'").run();
+      const changed = db.prepare(`UPDATE customer_followups SET state='unverified' WHERE state='pending'${scope}`).run(...scopeArgs);
       if (changed.changes) console.warn(`事件流断开，${changed.changes} 条等待跟进因可能漏收回复而暂停。`);
     }
     connected = isConnected;
@@ -150,16 +152,16 @@ export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmCl
     catch (error) { const accountStore = new AccountStore(dir); try { accountStore.blockXChatPin(accountId); } finally { accountStore.close(); } throw error; }
     finally { bytes.fill(0); }
   }
-  function enqueue(account: string, peer: string, eventKey: string, getText: (pin: string) => Promise<string | null>) {
-    if (stopped) return;
+  function enqueue(account: string, peer: string, eventKey: string, getText: (pin: string) => Promise<string | null>, requirePin = true) {
+    if (stopped || (opts.accountId && opts.accountId !== account)) return;
     const pin = pinFor(account);
-    if (!pin) return;
+    if (requirePin && !pin) return;
     if (!save(account, peer, eventKey, 'user', '', 'received').changes) return;
     const incomingId = Number((db.prepare('SELECT id FROM messages WHERE event_key=?').get(eventKey) as { id: number }).id);
     cancelFollowup(account, peer);
     let phase = '解密或读取消息', sendStarted = false;
     chain = chain.then(async () => {
-      const text = await getText(pin);
+      const text = await getText(pin ?? '');
       if (!text) { db.prepare("UPDATE messages SET state='ignored' WHERE event_key=?").run(eventKey); return; }
       db.prepare("UPDATE messages SET text=?,state='processing' WHERE event_key=?").run(text, eventKey);
       if (latestUserId(account, peer) !== incomingId) { db.prepare("UPDATE messages SET state='merged' WHERE event_key=?").run(eventKey); return; }
@@ -186,11 +188,12 @@ export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmCl
     scheduleFollowup(account, peer, Number(sent.lastInsertRowid), baseline, text);
   }
   function queueWelcome(account: string, peer: string, username: string): boolean {
-    if (stopped || !reserveWelcome(account, peer)) return false;
+    if (stopped || (opts.accountId && opts.accountId !== account) || !reserveWelcome(account, peer)) return false;
     chain = chain.then(async () => {
       const pin = pinFor(account);
       if (pin && latestUserId(account, peer)) { db.prepare("UPDATE welcomes SET state='skipped' WHERE account_id=? AND peer_id=?").run(account, peer); return; }
-      const text = await generateDmReply(pin ? opts.llm() : null, { username }, pin ? '回关后的第一条私信' : '一次性欢迎');
+      const useLlm = Boolean(pin || opts.llmWelcome);
+      const text = await generateDmReply(useLlm ? opts.llm() : null, { username }, useLlm ? '回关后的第一条私信' : '一次性欢迎');
       const baseline = latestUserId(account, peer);
       if (pin && baseline) { db.prepare("UPDATE welcomes SET state='skipped' WHERE account_id=? AND peer_id=?").run(account, peer); return; }
       const reserved = db.prepare("UPDATE welcomes SET state='sending' WHERE account_id=? AND peer_id=? AND state='pending'").run(account, peer);
@@ -208,6 +211,12 @@ export function createCustomerService(opts: { llm: () => any; dm: Pick<LocalDmCl
     hasPin(account: string) { return !!pinFor(account); },
     reserveWelcome, recordWelcome, queueWelcome, startFollowupMonitoring, setConnection,
     dm(event: DmEvent) { enqueue(event.accountId, event.senderId, `dm:${event.accountId}:${event.messageId}`, async () => event.text); },
+    observeBrowserChat(event: ChatEvent) {
+      if (!stopped && (!opts.accountId || opts.accountId === event.accountId)) cancelFollowup(event.accountId, event.senderId);
+    },
+    browserChat(event: ChatEvent, text: string) {
+      enqueue(event.accountId, event.senderId, `chat:${event.accountId}:${event.messageId}`, async () => text, false);
+    },
     chat(event: ChatEvent) {
       const participants = event.conversationId.split(':');
       if (participants.length !== 2 || !participants.includes(event.accountId) || !participants.includes(event.senderId)) return;

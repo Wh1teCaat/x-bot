@@ -26,9 +26,11 @@ test('followers-only cannot accidentally process a single post', () => {
 
 function fakePage(store: any) {
   let user: any = null;
+  const context = {};
   globalThis.fetch = (async () => new Response(JSON.stringify({ token: 'test-session', user: { email: 'test@example.com' } }), { status: 200 })) as any;
   (globalThis as any).__followerStore = store;
   return {
+    context: () => context,
     url: () => 'chrome-extension://extension/index.html', goto: async () => {},
     waitForFunction: async () => {}, waitForTimeout: async () => {},
     locator: () => ({ innerText: async () => '' }),

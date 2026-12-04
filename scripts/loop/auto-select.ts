@@ -6,6 +6,6 @@ export function selectCookieAccounts(
   hasCookie: (accountId: string) => boolean,
 ): AccountRecord[] {
   return accounts.filter((account) =>
-    Boolean(account.uuid) && account.authenticated && hasCookie(account.uuid!),
+    Boolean(account.uuid) && account.authenticated && !account.invalid && hasCookie(account.uuid!),
   );
 }

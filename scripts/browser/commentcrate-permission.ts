@@ -1,4 +1,5 @@
 import type { Page } from 'playwright';
+import { actionDelay, pageAction } from './action-delay.ts';
 
 /** 检查 X 站点权限；缺失时让用户在扩展页面主动授权，并等待 Chrome 的确认。 */
 export async function ensureCommentCratePermission(page: Page, options: { headless?: boolean; timeoutMs?: number; label?: string } = {}): Promise<void> {
@@ -10,6 +11,7 @@ export async function ensureCommentCratePermission(page: Page, options: { headle
   });
   if (granted) return;
   if (options.headless) throw new Error('CommentCrate 缺少 X 站点权限；请关闭 X_HEADLESS，在浏览器窗口中完成授权');
+  await actionDelay(page);
   await page.evaluate((label) => {
     const crate = (globalThis as any).CommentCrate;
     const platform = crate.platformsMeta.PLATFORMS.find((p: any) => p.id === 'x');
@@ -32,7 +34,7 @@ export async function ensureCommentCratePermission(page: Page, options: { headle
     });
     container.append(title, info, button, message); document.body.append(container);
   }, options.label || '');
-  await page.bringToFront();
+  await pageAction(() => page.bringToFront(), page);
   console.log('请在浏览器的 CommentCrate 授权页点击“授权访问 X”，并在 Chrome 提示中选择允许；完成后自动继续。');
   try {
     await page.waitForFunction(() => document.getElementById('xbot-permission-result')?.getAttribute('data-state') === 'granted',

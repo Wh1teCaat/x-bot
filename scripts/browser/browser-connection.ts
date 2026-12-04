@@ -1,6 +1,6 @@
 import '../../src/runtime-config.ts';
 /** 验证并连接指定的 Google Chrome 调试端口。 */
-import { chromium } from 'playwright';
+import { chromium, type Browser } from 'playwright';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { homedir } from 'node:os';
@@ -9,6 +9,21 @@ import { BitBrowserClient } from './bitbrowser-client.ts';
 
 const execFileAsync = promisify(execFile);
 const chromePath = /(?:^|\/)Google Chrome\.app\/Contents\/MacOS\/Google Chrome(?:\s|$)/;
+const pageDownloadBrowsers = new WeakSet<Browser>();
+
+export function usesPageDownloads(browser: Browser | null): boolean {
+  return Boolean(browser && pageDownloadBrowsers.has(browser));
+}
+
+export async function connectBitBrowserCDP(endpoint: string, timeout = 30000, connect = chromium.connectOverCDP.bind(chromium)) {
+  try { return await connect(endpoint, { timeout }); }
+  catch (error) {
+    if (!/Browser\.setDownloadBehavior[^\n]*Browser context management is not supported/i.test(error.message)) throw error;
+    const browser = await connect(endpoint, { timeout, noDefaults: true, isLocal: true });
+    pageDownloadBrowsers.add(browser);
+    return browser;
+  }
+}
 
 /** 仅接受项目安装的 Playwright 浏览器、显式配置的浏览器或正式版 Chrome。 */
 function isAllowedBrowser(command: string): boolean {
@@ -46,13 +61,14 @@ export async function connectTestingBrowser({ timeout = 60000, port: requestedPo
     bit = { pid, windowId };
   }
   const pid = await verifyTestingListener(port, execFileAsync, process.platform, bit);
-  let browser;
+  const connect = bit ? connectBitBrowserCDP : (endpoint: string, timeout: number) => chromium.connectOverCDP(endpoint, { timeout });
+  let browser: Browser;
   try {
     // A browser launched with --remote-debugging-port uses a per-session WebSocket ID.
-    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: Math.min(timeout, 5000) });
+    browser = await connect(`http://127.0.0.1:${port}`, Math.min(timeout, 5000));
   } catch {
     // Chrome's interactive remote-debugging UI also exposes this stable endpoint.
-    browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}/devtools/browser`, { timeout });
+    browser = await connect(`ws://127.0.0.1:${port}/devtools/browser`, timeout);
   }
   try {
     if (bit && await new BitBrowserClient(process.env.XBOT_BIT_API_URL!).pid(bit.windowId) !== bit.pid) throw new Error('比特浏览器窗口进程发生变化');

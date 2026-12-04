@@ -11,6 +11,12 @@ test("normalizes and truncates copied text", () => {
   assert.equal(normalizeText("  hello world  "), "hello world");
   assert.equal(normalizeText("x".repeat(300)).length, 280);
   assert.equal(normalizeText(null), "");
+  assert.equal(normalizeText("한".repeat(141)), "한".repeat(140));
+  const prefix = "a".repeat(278);
+  assert.equal(normalizeText(prefix + "👩🏽‍🚀!"), prefix + "👩🏽‍🚀");
+  const url = "https://example.com/" + "b".repeat(300);
+  assert.equal(normalizeText("a".repeat(256) + " " + url), "a".repeat(256) + " " + url);
+  assert.equal(normalizeText("a".repeat(257) + " " + url), "a".repeat(257));
 });
 
 test("posts text and images once and skips already processed and empty ones", async () => {
@@ -120,6 +126,27 @@ test("mirrorTweet posts text even without images", async () => {
     assert.deepEqual(mediaIds, []);
     store.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("leaves a post pending when X rejects the request for insufficient credits", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "x-mirror-core-"));
+  const store = new MirrorStore(join(dir, "mirror.sqlite"));
+  try {
+    const watch = { targetUsername: "Target", targetId: "111", posterId: "p1", sinceId: null, enabled: true };
+    const creditsDepleted = Object.assign(new Error("credits depleted"), { status: 402 });
+    const client = {
+      fetchTimeline: async () => ({ tweets: [{ id: "1", text: "x", images: [] }], newestId: "1" }),
+      uploadImage: async () => { throw new Error("unused"); },
+      postTweet: async (): Promise<{ id: string }> => { throw creditsDepleted; },
+    };
+    await assert.rejects(() => mirrorNewPosts({ store, watch, client }), { status: 402 });
+    assert.equal(store.postStatus("111", "1", "p1"), undefined);
+    client.postTweet = async () => { return { id: "posted" }; };
+    assert.equal((await mirrorNewPosts({ store, watch, client })).posted, 1);
+  } finally {
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

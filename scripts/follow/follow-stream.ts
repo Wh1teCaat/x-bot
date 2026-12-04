@@ -51,8 +51,8 @@ async function main() {
   if (command === 'run') {
     await withActivityStreamLock(async () => {
       customer.startFollowupMonitoring();
-      console.log(await ensureFollowSubscription(api, accountId));
       const userApi = makeActivityApi({ accountId, useAppToken: false, controller });
+      console.log(await ensureFollowSubscription(api, accountId, userApi));
       for (const eventType of ['dm.received', 'chat.received'] as const) {
         try { console.log(await ensureMessageSubscription(api, accountId, eventType, userApi)); }
         catch (error) { console.error(`${eventType} 订阅失败：${error instanceof Error ? error.message : String(error)}`); }

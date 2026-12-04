@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { safeLog } from './runtime-monitor.ts';
 
-type Account = { uuid?: string | null; username?: string; name?: string | null; authenticated?: boolean };
+type Account = { uuid?: string | null; username?: string; name?: string | null; authenticated?: boolean; invalid?: boolean };
 export const stageLabels: Record<string, string> = { search: '搜索博主帖子', export: '抓取帖子回复', 'followers-export': '抓取粉丝（200 人）', filter: '整理候选用户', qualify: '筛选关注/粉丝比例', evaluate: '模型评估', follow: '写入关注队列', done: '本轮完成' };
 function open(path: string) { return existsSync(path) ? new DatabaseSync(path, { readOnly: true }) : null; }
 function table(db: DatabaseSync | null, name: string) { return Boolean(db?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name)); }
@@ -101,7 +101,7 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
       const flow = latestWorkers.get('flow');
       const terminalFlow = flow && flow.status !== 'running' && flow.updatedAt >= Math.max(...sessions.map(s => s.startedAt)) ? flow : null;
       const status = active.length ? 'running' : fallback?.status === 'running' ? 'running' : terminalFlow?.status || sessions[0]?.status || fallback?.status || 'idle';
-      return { id, username: account.username || id, name: account.name || account.username || id, authorized: Boolean(account.authenticated), status, needsAttention, stats, sessions, fallback, checkpoints, nextFollowAt };
+      return { id, username: account.username || id, name: account.name || account.username || id, authorized: Boolean(account.authenticated), invalid: Boolean(account.invalid), status, needsAttention: Boolean(account.invalid) || needsAttention, stats, sessions, fallback, checkpoints, nextFollowAt };
     });
     let logs: any[] = [], steps: any[] = [];
     if (options.accountId && result.length && table(runtime, 'runtime_logs')) {

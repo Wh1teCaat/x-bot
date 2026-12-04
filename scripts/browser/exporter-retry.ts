@@ -14,6 +14,9 @@ export class ExporterRetry {
   }
   get() { return this.db.prepare('SELECT attempts,next_at,state FROM exporter_retry WHERE scope=?').get(this.scope) as { attempts: number; next_at: number; state: string } | undefined; }
   success() { this.db.prepare('DELETE FROM exporter_retry WHERE scope=?').run(this.scope); }
+  clearExhausted() {
+    return Boolean(this.db.prepare("DELETE FROM exporter_retry WHERE scope=? AND state='manual' AND attempts>=4").run(this.scope).changes);
+  }
   stop() { this.db.prepare("INSERT INTO exporter_retry VALUES(?,0,0,'manual') ON CONFLICT(scope) DO UPDATE SET next_at=0,state='manual'").run(this.scope); }
   fail() {
     const prior = this.get();
@@ -28,7 +31,10 @@ export class ExporterRetry {
     const sleep = options.sleep || (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
     for (;;) {
       const current = this.get();
-      if (current?.state === 'manual') throw new ExporterError(current.attempts >= 4 ? 'exporter24 重试次数已耗尽，需要人工检查' : 'exporter24 上次遇到登录、额度或任务状态异常，仍处于人工检查状态', false);
+      if (current?.state === 'manual') {
+        if (current.attempts >= 4) throw new ExporterRetryExhaustedError();
+        throw new ExporterError('exporter24 上次遇到登录、额度或任务状态异常，仍处于人工检查状态', false);
+      }
       while (current && current.next_at > this.now()) {
         await options.guard();
         await sleep(Math.min(30_000, current.next_at - this.now()));
@@ -43,8 +49,9 @@ export class ExporterRetry {
         await options.guard();
         if (!isRetryableExporterError(error)) { console.error(`exporter24 原始错误：${error instanceof Error ? error.message : String(error)}`); this.stop(); throw new ExporterError('exporter24 需要人工检查登录、额度或任务状态', false, error); }
         if (options.safeToRetry && !await options.safeToRetry()) { this.stop(); throw new ExporterError('无法确认 exporter24 任务已停止，请人工检查后恢复', false, error); }
+        console.warn(`exporter24 暂时错误：${String(error?.message || error).split('\n', 1)[0]}`);
         const next = this.fail();
-        if (next.state === 'manual') throw new ExporterError('exporter24 重试次数已耗尽，需要人工检查', false, error);
+        if (next.state === 'manual') throw new ExporterRetryExhaustedError(error);
         console.log(`exporter24 暂时不可用，第 ${next.attempts} 次退避至 ${new Date(next.next).toLocaleString('zh-CN', { hour12: false })}。`);
       }
     }
@@ -55,6 +62,12 @@ export class ExporterError extends Error {
   readonly source = 'exporter';
   readonly retryable: boolean;
   constructor(message: string, retryable: boolean, cause?: unknown) { super(message, { cause }); this.retryable = retryable; }
+}
+
+export class ExporterRetryExhaustedError extends ExporterError {
+  constructor(cause?: unknown) {
+    super('exporter24 重试次数已耗尽，需要人工检查', false, cause);
+  }
 }
 
 /** 登录接口的网络错误与身份、额度等需要人工处理的错误分开。 */

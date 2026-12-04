@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 
+export const FOLLOW_BATCH_SIZE = 10;
+
 export type OutboxItem = { account_id: string; target_id: string; username: string; source: string; status: string };
 
 /** 持久队列按账号和 X 数字 ID 去重。处理中断的条目不自动重发。 */
@@ -22,11 +24,47 @@ export class FollowOutbox {
   enqueue(account: string, rows: Array<{ id: string; username: string; source: string }>) {
     const insert = this.db.prepare("INSERT OR IGNORE INTO follow_outbox VALUES (?, ?, ?, ?, 'queued', ?, NULL)");
     const source = this.db.prepare('INSERT OR IGNORE INTO follow_outbox_sources VALUES (?, ?, ?)');
+    const knownTarget = this.db.prepare("SELECT target_id FROM follow_outbox WHERE account_id=? AND username=? COLLATE NOCASE AND target_id NOT LIKE '@%' LIMIT 1");
     this.db.exec('BEGIN IMMEDIATE');
-    try { let added = 0; for (const row of rows) { added += Number(insert.run(account, row.id, row.username, row.source, Date.now()).changes); source.run(account, row.id, row.source); } this.db.exec('COMMIT'); return added; }
+    try {
+      let added = 0;
+      for (const row of rows) {
+        const known = row.id.startsWith('@') ? knownTarget.get(account, row.username)?.target_id : undefined;
+        const id = String(known ?? row.id);
+        added += Number(insert.run(account, id, row.username, row.source, Date.now()).changes);
+        source.run(account, id, row.source);
+      }
+      this.db.exec('COMMIT');
+      return added;
+    }
     catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
-  pending(account: string): OutboxItem[] { return this.db.prepare("SELECT * FROM follow_outbox WHERE account_id=? AND status='queued' ORDER BY updated_at,target_id LIMIT 20").all(account) as OutboxItem[]; }
+  pending(account: string): OutboxItem[] {
+    return this.db.prepare("SELECT * FROM follow_outbox WHERE account_id=? AND status='queued' ORDER BY updated_at,target_id LIMIT ?")
+      .all(account, FOLLOW_BATCH_SIZE) as OutboxItem[];
+  }
+  queued(account: string, target: string): OutboxItem | undefined {
+    return this.db.prepare("SELECT * FROM follow_outbox WHERE account_id=? AND target_id=? AND status='queued'").get(account, target) as OutboxItem | undefined;
+  }
+  sources(account: string, target: string): string[] {
+    return (this.db.prepare('SELECT source FROM follow_outbox_sources WHERE account_id=? AND target_id=? ORDER BY rowid').all(account, target) as { source: string }[]).map(row => row.source);
+  }
+  /** Resolve a username-only row to the same numeric key used by API attempts. */
+  bindTarget(item: OutboxItem, target: string): OutboxItem | undefined {
+    if (!item.target_id.startsWith('@')) return item;
+    const account = item.account_id;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const moved = this.db.prepare("UPDATE OR IGNORE follow_outbox SET target_id=? WHERE account_id=? AND target_id=? AND status='queued'")
+        .run(target, account, item.target_id).changes;
+      this.db.prepare('INSERT OR IGNORE INTO follow_outbox_sources SELECT account_id,?,source FROM follow_outbox_sources WHERE account_id=? AND target_id=?')
+        .run(target, account, item.target_id);
+      this.db.prepare('DELETE FROM follow_outbox_sources WHERE account_id=? AND target_id=?').run(account, item.target_id);
+      if (!moved) this.db.prepare("DELETE FROM follow_outbox WHERE account_id=? AND target_id=? AND status='queued'").run(account, item.target_id);
+      this.db.exec('COMMIT');
+      return moved ? { ...item, target_id: target } : undefined;
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
   /** 已确认回关且由入站关注触发的目标；pending 和不确定结果不发送欢迎。 */
   completedInbound(): OutboxItem[] {
     return this.db.prepare(`SELECT o.* FROM follow_outbox o

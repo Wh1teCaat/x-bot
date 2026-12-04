@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>X 账号授权与 Cookie 导入</title>
   <style>
-:root{color-scheme:light;--ink:#172b2a;--muted:#6c7c78;--line:#dce5df;--green:#18734d;--bg:#f4f6f2;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:var(--green);text-decoration:none}a:hover{text-decoration:underline}button,input,select{font:inherit}button,a,input,select,summary{outline-offset:5px}button{cursor:pointer;border:1px solid var(--line);background:white;color:var(--ink);border-radius:8px;padding:7px 13px}button:hover{background:#edf3ed}button:disabled{opacity:.55;cursor:wait}header{height:72px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 5vw;background:#fcfdfb}.brand{display:flex;align-items:center;gap:11px;font-weight:700;letter-spacing:1px}.brand b{background:var(--ink);color:#fff;width:32px;height:32px;border-radius:9px;text-align:center;line-height:32px;font-size:20px}nav{display:flex;gap:26px;height:100%;align-items:center}nav a{color:var(--muted);height:100%;display:flex;align-items:center}nav a[aria-current]{color:var(--ink);border-bottom:2px solid var(--green)}main{max-width:1320px;margin:auto;padding:38px 5vw 48px}.eyebrow{font:11px var(--mono);letter-spacing:2px;color:var(--green);margin:0 0 10px}.title-row{display:flex;justify-content:space-between;align-items:center;gap:16px}h1{font-size:30px;letter-spacing:-1px;line-height:1.25;margin:0 0 10px}p{margin:0;color:var(--muted)}
-h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px solid var(--line);border-radius:12px;background:white;padding:22px;margin-bottom:16px}.panel p{margin-bottom:16px}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:16px}.primary{background:var(--green);border-color:var(--green);color:white}.primary:hover{background:#125c3d}small{color:var(--muted)}code{font-family:var(--mono);overflow-wrap:anywhere}textarea{width:100%;min-height:220px;resize:vertical;border:1px solid var(--line);border-radius:8px;background:#fcfdfb;color:var(--ink);padding:14px;font:13px/1.7 var(--mono);outline-offset:5px}input[type=file]{max-width:100%;color:var(--muted)}input::file-selector-button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 13px;background:#fcfdfb;color:var(--ink);margin-right:12px;cursor:pointer}ul{list-style:none;padding:0;margin:16px 0}li{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}li:last-child{border-bottom:0}.tag{display:inline-block;padding:3px 8px;border-radius:5px;background:#f0f3ef;color:#6d7b73;margin-left:6px;font-size:11px}pre{background:#f3f6f0;border:1px solid var(--line);border-radius:8px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.7 var(--mono)}.field-label{display:block;font-size:12px;color:var(--muted);margin-bottom:8px}@media(max-width:900px){main{padding:26px 20px}}@media(max-width:520px){header{padding:0 20px;height:auto;min-height:62px;flex-wrap:wrap;gap:8px}.brand{font-size:12px}nav{gap:16px;font-size:12px;min-height:44px}h1{font-size:26px}.panel{padding:16px}.row{align-items:flex-start}textarea{font-size:12px}}
+:root{color-scheme:light;--ink:#172b2a;--muted:#6c7c78;--line:#dce5df;--green:#18734d;--bg:#f4f6f2;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:var(--green);text-decoration:none}a:hover{text-decoration:underline}button,input,select{font:inherit}button,a,input,select,summary{outline-offset:5px}button{cursor:pointer;border:1px solid var(--line);background:white;color:var(--ink);border-radius:8px;padding:7px 13px}button:hover{background:#edf3ed}button:disabled{opacity:.55;cursor:wait}[hidden]{display:none!important}header{height:72px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 5vw;background:#fcfdfb}.brand{display:flex;align-items:center;gap:11px;font-weight:700;letter-spacing:1px}.brand b{background:var(--ink);color:#fff;width:32px;height:32px;border-radius:9px;text-align:center;line-height:32px;font-size:20px}nav{display:flex;gap:26px;height:100%;align-items:center}nav a{color:var(--muted);height:100%;display:flex;align-items:center}nav a[aria-current]{color:var(--ink);border-bottom:2px solid var(--green)}main{max-width:1320px;margin:auto;padding:38px 5vw 48px}.eyebrow{font:11px var(--mono);letter-spacing:2px;color:var(--green);margin:0 0 10px}.title-row{display:flex;justify-content:space-between;align-items:center;gap:16px}h1{font-size:30px;letter-spacing:-1px;line-height:1.25;margin:0 0 10px}p{margin:0;color:var(--muted)}
+h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px solid var(--line);border-radius:12px;background:white;padding:22px;margin-bottom:16px}.panel p{margin-bottom:16px}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:16px}.primary{background:var(--green);border-color:var(--green);color:white}.primary:hover{background:#125c3d}small{color:var(--muted)}code{font-family:var(--mono);overflow-wrap:anywhere}textarea{width:100%;min-height:220px;resize:vertical;border:1px solid var(--line);border-radius:8px;background:#fcfdfb;color:var(--ink);padding:14px;font:13px/1.7 var(--mono);outline-offset:5px}input[type=file]{max-width:100%;color:var(--muted)}input::file-selector-button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 13px;background:#fcfdfb;color:var(--ink);margin-right:12px;cursor:pointer}#account-identity{overflow-wrap:anywhere}.tag{display:inline-block;padding:3px 8px;border-radius:5px;background:#f0f3ef;color:#6d7b73;margin-left:6px;font-size:11px}pre{background:#f3f6f0;border:1px solid var(--line);border-radius:8px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.7 var(--mono)}.field-label{display:block;font-size:12px;color:var(--muted);margin-bottom:8px}@media(max-width:900px){main{padding:26px 20px}}@media(max-width:520px){header{padding:0 20px;height:auto;min-height:62px;flex-wrap:wrap;gap:8px}.brand{font-size:12px}nav{gap:16px;font-size:12px;min-height:44px}h1{font-size:26px}.panel{padding:16px}.row{align-items:flex-start}textarea{font-size:12px}}
 </style>
 </head>
 <body><header><a class="brand" href="/console"><b>𝕏</b> BOT <span style="font-weight:400;color:#87968c">/</span> WORKSPACE</a><nav aria-label="主导航"><a href="/console">控制台</a><a href="/cookies" aria-current="page">账号设置</a></nav></header><main>
@@ -22,8 +22,22 @@ h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px so
 
   <section class="panel">
   <h2>2. 已授权账号</h2>
-  <ul id="accounts"><li>正在读取…</li></ul>
-  <div class="row"><button class="secondary" id="refresh">刷新</button><small>显示 cookie 与浏览器就绪状态</small></div>
+  <form id="account-lookup" class="row">
+    <label for="username">X 用户名</label>
+    <input id="username" name="username" placeholder="@username" pattern="@?[A-Za-z0-9_]{1,15}" maxlength="16" autocomplete="off" required>
+    <button class="primary" type="submit">检查浏览器状态</button>
+  </form>
+  <div id="lookup-status" class="row" role="status" hidden></div>
+  <div id="account-result" hidden>
+    <div class="row"><strong id="account-identity"></strong><span id="account-badges"></span></div>
+    <form id="pin-form" class="row">
+      <label for="pin">XChat PIN</label>
+      <input id="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="四位数字" required>
+      <button id="pin-save" type="submit">保存 PIN</button>
+      <button id="pin-remove" type="button" hidden>移除 PIN</button>
+      <small id="pin-status" role="status"></small>
+    </form>
+  </div>
 
   </section>
   <section class="panel">
@@ -43,72 +57,99 @@ h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px so
   <pre id="result" role="status" aria-live="polite" hidden></pre>
 
   </section>
+  <section class="panel">
+    <h2>比特浏览器窗口与登录</h2>
+    <p>每次输入一个 X 账号，第三项填写验证器密钥。创建会把凭据保存到一个新的比特窗口。测试登录使用临时窗口。</p>
+    <form id="login-test-form" method="post" autocomplete="off">
+      <label class="field-label" for="login-test-input">用户名----密码----2FA密钥</label>
+      <div class="row">
+        <input id="login-test-input" type="password" autocomplete="off" spellcheck="false" maxlength="2048" size="42" required>
+        <button type="submit" value="test">测试登录</button>
+        <button class="primary" type="submit" value="create">创建比特窗口</button>
+      </div>
+    </form>
+    <pre id="login-test-status" role="status" aria-live="polite" hidden></pre>
+  </section>
 </main>
 <script>
   const headers = { 'X-Local-Request': '1' };
 
-  async function loadAccounts() {
-    const list = document.querySelector('#accounts');
-    try {
-      const response = await fetch('/api/cookies', { headers });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || '读取失败');
-      list.replaceChildren();
-      for (const account of data.accounts) {
-        const item = document.createElement('li');
-        item.textContent = `${account.user.name} (@${account.user.username}) · ID ${account.user.id}`;
-        const scopes = (account.scope || '').split(/\s+/);
-        const scopeTag = document.createElement('span');
-        scopeTag.className = 'tag';
-        scopeTag.textContent = scopes.includes('follows.write') ? '已授权关注' : '需要重新授权关注权限';
-        const cookieTag = document.createElement('span');
-        cookieTag.className = 'tag';
-        cookieTag.textContent = account.hasCookie ? '已导入 cookie' : '无 cookie';
-        const readyTag = document.createElement('span');
-        readyTag.className = 'tag';
-        readyTag.textContent = account.chromeReady ? '浏览器已就绪' : '待检查';
-        item.append(scopeTag, cookieTag, readyTag);
-        const pinForm = document.createElement('form');
-        pinForm.className = 'row';
-        const pinInput = document.createElement('input');
-        pinInput.type = 'password'; pinInput.inputMode = 'numeric'; pinInput.maxLength = 4; pinInput.pattern = '[0-9]{4}'; pinInput.required = true; pinInput.autocomplete = 'off'; pinInput.placeholder = '四位 XChat PIN';
-        const pinButton = document.createElement('button');
-        pinButton.type = 'submit'; pinButton.className = 'secondary'; pinButton.textContent = account.hasXChatPin ? '更新 PIN' : '导入 PIN';
-        const pinStatus = document.createElement('small');
-        pinStatus.textContent = account.xchatPinBlocked ? '解锁失败，请检查后重新导入 PIN' : account.hasXChatPin ? '已保存 PIN' : '未保存 PIN';
-        pinForm.append(pinInput, pinButton, pinStatus);
-        if (account.hasXChatPin) {
-          const removePin = document.createElement('button');
-          removePin.type = 'button'; removePin.className = 'secondary'; removePin.textContent = '移除 PIN';
-          removePin.addEventListener('click', async () => {
-            removePin.disabled = true;
-            try {
-              const response = await fetch(`/api/accounts/${account.user.id}/xchat-pin`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: null }) });
-              const result = await response.json();
-              if (!response.ok) throw new Error(result.error || '移除失败');
-              await loadAccounts();
-            } catch (error) { pinStatus.textContent = `移除失败：${error.message}`; removePin.disabled = false; }
-          });
-          pinForm.append(removePin);
-        }
-        pinForm.addEventListener('submit', async (event) => {
-          event.preventDefault(); pinButton.disabled = true;
-          try {
-            const response = await fetch(`/api/accounts/${account.user.id}/xchat-pin`, { method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ pin: pinInput.value }) });
-            const result = await response.json();
-            if (!response.ok) throw new Error(result.error || '保存失败');
-            pinInput.value = ''; pinStatus.textContent = '已保存 PIN'; pinButton.textContent = '更新 PIN';
-          } catch (error) { pinStatus.textContent = `保存失败：${error.message}`; }
-          finally { pinButton.disabled = false; }
-        });
-        item.append(pinForm);
-        list.append(item);
-      }
-      if (!data.accounts.length) list.textContent = '尚未授权账号';
-    } catch (error) {
-      list.textContent = `读取失败：${error.message}`;
-    }
+  const $ = (id) => document.getElementById(id);
+  const lookupForm = $('account-lookup');
+  const lookupButton = lookupForm.querySelector('button');
+  const browserStates = {
+    open: '比特窗口已打开', closed: '比特窗口已关闭', unavailable: '比特 API 暂不可用',
+    unassigned: '暂无专用窗口', unbound: '未绑定比特窗口',
+  };
+  let selectedAccount;
+
+  function showPinStatus(hasPin, blocked = false) {
+    $('pin-save').textContent = hasPin ? '更新 PIN' : '保存 PIN';
+    $('pin-remove').hidden = !hasPin;
+    $('pin-status').textContent = blocked ? '解锁失败，请检查后重新保存 PIN' : hasPin ? '已保存 PIN' : '未保存 PIN';
   }
+
+  async function lookupAccount(username) {
+    if (lookupButton.disabled) return;
+    lookupButton.disabled = true;
+    selectedAccount = undefined;
+    $('account-result').hidden = true;
+    $('pin').value = '';
+    $('lookup-status').hidden = false;
+    $('lookup-status').textContent = '正在查询…';
+    try {
+      const response = await fetch(`/api/accounts/by-username/${encodeURIComponent(username)}/browser-status`, { headers });
+      const account = await response.json();
+      if (!response.ok) throw new Error(account.error || '查询失败');
+      $('account-identity').textContent = `${account.user.name} (@${account.user.username}) · ID ${account.user.id}`;
+      const labels = [
+        (account.scope || '').split(/\s+/).includes('follows.write') ? '已授权关注' : '缺少关注权限',
+        account.hasCookie ? '已导入 Cookie' : '无 Cookie',
+        browserStates[account.windowStatus],
+        account.invalid ? '已失效（封禁）' : account.browserReady || account.chromeReady ? '浏览器已就绪' : null,
+      ];
+      const tags = labels.filter(Boolean).map(label => {
+        const tag = document.createElement('span');
+        tag.className = 'tag';
+        tag.textContent = label;
+        return tag;
+      });
+      $('account-badges').replaceChildren(...tags);
+      showPinStatus(account.hasXChatPin, account.xchatPinBlocked);
+      selectedAccount = account.user;
+      $('account-result').hidden = false;
+      $('lookup-status').hidden = true;
+    } catch (error) { $('lookup-status').textContent = error.message; }
+    finally { lookupButton.disabled = false; }
+  }
+
+  async function savePin(pin) {
+    const account = selectedAccount;
+    if (!account) return;
+    $('pin-save').disabled = $('pin-remove').disabled = true;
+    try {
+      const response = await fetch(`/api/accounts/${account.id}/xchat-pin`, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ pin }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || '保存失败');
+      if (selectedAccount !== account) return;
+      $('pin').value = '';
+      showPinStatus(data.hasXChatPin);
+    } catch (error) {
+      if (selectedAccount === account) $('pin-status').textContent = error.message;
+    } finally { $('pin-save').disabled = $('pin-remove').disabled = false; }
+  }
+
+  lookupForm.addEventListener('submit', event => {
+    event.preventDefault();
+    void lookupAccount($('username').value.trim().replace(/^@/, ''));
+  });
+  $('pin-form').addEventListener('submit', event => {
+    event.preventDefault();
+    void savePin($('pin').value);
+  });
+  $('pin-remove').addEventListener('click', () => savePin(null));
 
   async function importCookies() {
     const button = document.querySelector('#import');
@@ -129,7 +170,7 @@ h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px so
       if (!response.ok) throw new Error(data.error || '导入失败');
       const lines = data.results.map((item) => `${item.ok ? 'OK' : 'FAIL'} ${item.username || item.accountId || ''}${item.ok ? ` · ${item.cookies} 个 cookie` : ` · ${item.error}`}`);
       result.textContent = `成功 ${data.imported} 个，失败 ${data.failed} 个\n\n${lines.join('\n')}`;
-      await loadAccounts();
+      if (selectedAccount) await lookupAccount(selectedAccount.username);
     } catch (error) {
       result.textContent = `导入失败：${error.message}`;
     } finally {
@@ -137,11 +178,36 @@ h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px so
     }
   }
 
-  document.querySelector('#refresh').addEventListener('click', loadAccounts);
   document.querySelector('#import').addEventListener('click', importCookies);
   document.querySelector('#file').addEventListener('change', async (event) => {
     const file = event.target.files && event.target.files[0];
     if (file) document.querySelector('#payload').value = await file.text();
   });
-  loadAccounts();
+
+  $('login-test-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const buttons = [...event.currentTarget.querySelectorAll('button[type="submit"]')];
+    const create = event.submitter?.value === 'create';
+    const input = $('login-test-input');
+    const status = $('login-test-status');
+    if (buttons.some(button => button.disabled)) return;
+    buttons.forEach(button => { button.disabled = true; });
+    status.hidden = false;
+    status.textContent = create ? '正在创建比特窗口……' : '正在启动临时窗口并测试登录……';
+    try {
+      const body = JSON.stringify({ credentials: input.value });
+      input.value = '';
+      const response = await fetch(create ? '/api/browser/create-window' : '/api/browser/login-test', {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body,
+      });
+      const result = await response.json();
+      status.textContent = [result.message || result.error || '请求失败', result.name, result.id, result.cleanupWarning].filter(Boolean).join('\n');
+    } catch {
+      status.textContent = create ? '创建请求失败，请检查本地服务和比特窗口列表。' : '登录测试请求失败，请检查本地服务。';
+    } finally {
+      buttons.forEach(button => { button.disabled = false; });
+    }
+  });
 </script></body></html>

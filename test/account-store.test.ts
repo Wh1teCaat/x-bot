@@ -141,7 +141,16 @@ test("migrates legacy accounts.enc records into the table", () => {
     assert.equal(migrated!.authenticated, true);
     assert.equal(migrated!.accessToken, "legacy-access");
     assert.equal(migrated!.refreshToken, "legacy-refresh");
+    assert.equal(store.deleteInvalid('123'), false);
+    store.markSuspended('123');
     store.close();
+    const reopened = new AccountStore(dir);
+    assert.equal(reopened.getByUuid('123')?.invalid, true);
+    assert.equal(reopened.deleteInvalid('123'), true);
+    reopened.close();
+    const afterDeletion = new AccountStore(dir);
+    assert.equal(afterDeletion.getByUuid('123'), undefined);
+    afterDeletion.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

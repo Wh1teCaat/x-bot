@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { ExporterRetry, ExporterTransientError, isRetryableExporterError } from '../scripts/browser/exporter-retry.ts';
+import { ExporterRetry, ExporterRetryExhaustedError, ExporterTransientError, isRetryableExporterError } from '../scripts/browser/exporter-retry.ts';
 import { exchangeExporter24Token } from '../scripts/browser/exporter24.ts';
 import { classifyFailure } from '../scripts/loop/resilience.ts';
 
@@ -37,8 +37,10 @@ test('exporter stops after repeated failures and distinguishes X failures', asyn
   try {
     let now = 0, guardCalls = 0;
     const retry = new ExporterRetry(db, 'exporter:1', () => now, () => 0);
-    await assert.rejects(retry.run(async () => { throw new Error('exporter24 timeout'); }, { guard: () => {}, sleep: async ms => { now += ms; } }), /重试次数已耗尽/);
-    assert.equal(new ExporterRetry(db, 'exporter:1').get()?.state, 'manual');
+    await assert.rejects(retry.run(async () => { throw new Error('exporter24 timeout'); }, { guard: () => {}, sleep: async ms => { now += ms; } }), ExporterRetryExhaustedError);
+    const reopened = new ExporterRetry(db, 'exporter:1');
+    assert.equal(reopened.get()?.state, 'manual');
+    await assert.rejects(reopened.run(async () => assert.fail('exhausted exporter must not be called'), { guard: () => {} }), ExporterRetryExhaustedError);
     assert.equal(isRetryableExporterError(new Error('登录失效')), false);
     assert.equal(isRetryableExporterError(new Error('rate limit')), true);
     assert.equal(classifyFailure({ source: 'exporter', message: 'rate limit' }, 'followers-export').kind, 'exporter');
@@ -62,6 +64,10 @@ test('reports a manual stop without claiming retry attempts were exhausted', asy
   try {
     const retry = new ExporterRetry(db, 'exporter:1');
     retry.stop();
-    await assert.rejects(retry.run(async () => {}, { guard: () => {} }), /上次遇到.*人工检查/);
+    await assert.rejects(retry.run(async () => {}, { guard: () => {} }), error => {
+      assert.match((error as Error).message, /上次遇到.*人工检查/);
+      assert.equal(error instanceof ExporterRetryExhaustedError, false);
+      return true;
+    });
   } finally { db.close(); }
 });

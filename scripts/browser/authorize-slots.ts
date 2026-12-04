@@ -9,6 +9,7 @@ import { downloadExtension } from './download-extension.ts';
 import { COMMENTCRATE_EXTENSION_ID, findExtensionPackage } from './extension-packages.ts';
 import { EXPORTER24_EXTENSION_ID } from './exporter24.ts';
 import { ensureCommentCratePermission } from './commentcrate-permission.ts';
+import { pageAction } from './action-delay.ts';
 import { allSlotsAuthorized, markSlotAuthorized, slotAuthorizationReady } from './slot-authorization.ts';
 
 const releases: BrowserSlotRelease[] = [];
@@ -45,8 +46,8 @@ try {
           context = await chromium.launchPersistentContext(profile, { headless, executablePath, chromiumSandbox: true,
             ignoreDefaultArgs: ['--disable-extensions', '--use-mock-keychain', '--password-store=basic'],
             args: ['--no-first-run', `--disable-extensions-except=${extensions.join(',')}`, `--load-extension=${extensions.join(',')}`] });
-          const page = context.pages()[0] || await context.newPage();
-          await page.goto(`chrome-extension://${COMMENTCRATE_EXTENSION_ID}/popup/popup.html`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+          const page = context.pages()[0] || await pageAction(() => context.newPage());
+          await pageAction(() => page.goto(`chrome-extension://${COMMENTCRATE_EXTENSION_ID}/popup/popup.html`, { waitUntil: 'domcontentloaded', timeout: 30000 }), page);
           await ensureCommentCratePermission(page, { headless, label: `浏览器空位 ${release.slot}` });
         };
         try {

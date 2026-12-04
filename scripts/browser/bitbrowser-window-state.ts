@@ -6,6 +6,10 @@ import type { BrowserContext } from 'playwright';
 import { acquireExporterLock } from './exporter-lock.ts';
 import { EXPORTER24_EXTENSION_ID } from './exporter24.ts';
 import { clearExporterHistory, readExporterHistory, writeExporterHistory, type ExporterHistorySnapshot } from './bitbrowser-history-transfer.ts';
+import { pageAction } from './action-delay.ts';
+
+// 退出时保存历史仍需给浏览器留下足够的关闭时间。
+const SHUTDOWN_PAGE_DELAY_MS = 100;
 
 async function atomic(path: string, data: string | Buffer) {
   await mkdir(resolve(path, '..'), { recursive: true, mode: 0o700 });
@@ -36,8 +40,8 @@ export async function prepareBitWindowAccount(context: BrowserContext, windowId:
       if (entry.owner) { data.windows[windowId] = entry; await atomic(path, JSON.stringify(data)); }
     }
     if (entry.owner && !/^\d{1,19}$/.test(entry.owner)) throw new Error('窗口原账号记录无效');
-    page = await context.newPage();
-    await page.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/manifest.json`);
+    page = await pageAction(() => context.newPage());
+    await pageAction(() => page.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/manifest.json`), page);
     const hasDb = () => page!.evaluate(async () => (await indexedDB.databases()).some(item => item.name === 'IGE24Store'));
     if (!entry.owner && !entry.transition) {
       const cookies = await context.cookies(['https://x.com', 'https://twitter.com']);
@@ -73,7 +77,7 @@ export async function prepareBitWindowAccount(context: BrowserContext, windowId:
     for (const oldPage of context.pages()) {
       if (oldPage === page) continue;
       const url = oldPage.url();
-      if (/^https?:\/\/(?:[^/]+\.)?(?:x|twitter)\.com(?:[/:?#]|$)/i.test(url) || url.startsWith(`chrome-extension://${EXPORTER24_EXTENSION_ID}/`)) await oldPage.close();
+      if (/^https?:\/\/(?:[^/]+\.)?(?:x|twitter)\.com(?:[/:?#]|$)/i.test(url) || url.startsWith(`chrome-extension://${EXPORTER24_EXTENSION_ID}/`)) await pageAction(() => oldPage.close());
     }
     await clearExporterHistory(page);
     await context.clearCookies({ domain: /(^|\.)(x|twitter)\.com$/i });
@@ -87,7 +91,10 @@ export async function prepareBitWindowAccount(context: BrowserContext, windowId:
     data.windows[windowId] = { owner: account }; await atomic(path, JSON.stringify(data));
     console.log(saved ? `已恢复账号 ${account} 的 exporter 历史。` : `账号 ${account} 在此窗口没有 exporter 历史，将从头抓取。`);
     return true;
-  } finally { await page?.close().catch(() => {}); await unlock(); }
+  } finally {
+    if (page) await pageAction(() => page.close()).catch(() => {});
+    await unlock();
+  }
 }
 
 /** 正常退出时保存账号历史，原窗口暂不可用时可在其他窗口恢复。 */
@@ -98,9 +105,13 @@ export async function saveBitWindowAccount(context: BrowserContext, windowId: st
     const data = await json(resolve(root, 'bitbrowser-window-owners.json'), { version: 1, windows: {} });
     const entry = data.windows?.[windowId];
     if (!entry || entry.owner !== account || entry.transition) throw new Error('窗口归属不匹配，不能保存账号历史');
-    page = await context.newPage(); await page.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/manifest.json`);
+    page = await pageAction(() => context.newPage(), undefined, SHUTDOWN_PAGE_DELAY_MS);
+    await pageAction(() => page.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/manifest.json`), page, SHUTDOWN_PAGE_DELAY_MS);
     const exists = await page.evaluate(async () => (await indexedDB.databases()).some(item => item.name === 'IGE24Store'));
     const snapshot = exists ? await readExporterHistory(page) : null;
     await atomic(resolve(root, 'account-data', account, 'bit-exporter-history.bin'), serialize(snapshot));
-  } finally { await page?.close().catch(() => {}); await unlock(); }
+  } finally {
+    if (page) await pageAction(() => page.close(), undefined, SHUTDOWN_PAGE_DELAY_MS).catch(() => {});
+    await unlock();
+  }
 }

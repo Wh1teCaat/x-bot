@@ -1,4 +1,5 @@
 import '../../src/runtime-config.ts';
+import { xApiEnabled } from '../../src/runtime-config.ts';
 /** 长时 loop：启动 mirror 子进程监听，执行初始 loop，并持续处理延迟回复任务。 */
 
 import { stopProcessTree } from '../../src/process-stop.ts';
@@ -17,11 +18,18 @@ import { discoverFashionTarget, parseFashionQueries } from '../clone_user/fashio
 import { planFollowerRecovery, supersedeFollowerAttempts } from './follower-recovery.ts';
 import { followerBatchFailure, nextFollowerBrowserRetry, FOLLOWER_BROWSER_MAX_RETRIES } from './follower-schedule-retry.ts';
 import { ensureBitBinding } from '../browser/bitbrowser-binding.ts';
+import { LocalFollowClient } from '../follow/api-follow.ts';
+import { X_API_CREDITS_EXIT } from '../../src/x-api-circuit.ts';
+import { withBrowserAccountTask } from '../browser/browser-account-task.ts';
+import { readBrowserProfile } from '../browser/browser-profile.ts';
+import { discoverBrowserFashionTarget } from '../clone_user/browser-fashion-target.ts';
+import { XPageCircuit } from '../browser/x-page-circuit.ts';
+import { xPageScope } from '../browser/x-page-scope.ts';
 
 const raw = process.argv.slice(2);
 const accountId = raw[0];
 if (!/^\d{1,19}$/.test(accountId || '')) {
-  console.error('用法：npm run loop -- <账号数字ID> [--target <博主用户名>] [--cookie <文件>] [--language ar] [--evaluate] [--post <帖子链接>] [--resume <任务ID>] [--loop-only] [--mirror-once|--no-mirror] [--confirm-follow] [--check-only]');
+  console.error('用法：npm run loop -- <账号数字ID> [--target <博主用户名>] [--clone] [--cookie <文件>] [--language ar] [--evaluate] [--post <帖子链接>] [--resume <任务ID>] [--loop-only] [--mirror-once|--no-mirror] [--confirm-follow] [--check-only]');
   process.exit(1);
 }
 const telemetry = monitorProcess(accountId, 'flow');
@@ -36,6 +44,7 @@ let checkOnly = false;
 let yes = false;
 let confirmFollow = false;
 let loopOnly = false;
+let copyProfile = false;
 let followersOnly = false;
 let resumeId: string | undefined;
 for (let index = 1; index < raw.length; index++) {
@@ -45,6 +54,7 @@ for (let index = 1; index < raw.length; index++) {
   if (key === '--yes') { yes = true; continue; }
   if (key === '--confirm-follow') { confirmFollow = true; continue; }
   if (key === '--followers-only') { followersOnly = true; continue; }
+  if (key === '--clone') { copyProfile = true; continue; }
   if (key === '--loop-only') { loopOnly = true; continue; }
   if (key === '--mirror-once') { mirror = 'once'; continue; }
   if (key === '--no-mirror') { mirror = 'none'; continue; }
@@ -71,6 +81,7 @@ const readAccount = () => {
 };
 let account = readAccount();
 if (!account) { console.error(`未找到账号 ${accountId}，请先完成 X 授权`); process.exit(1); }
+if (account.invalid) { console.error('X 账号已被封禁，跳过启动。'); telemetry.finish('suspended'); process.exit(1); }
 const bitBinding = await ensureBitBinding(accountId, dataDir, cookiePath);
 const loginEnv = { ...process.env, ...(cookiePath ? { X_COOKIE_FILE: resolve(cookiePath) } : {}) };
 /** 粉丝常驻 loop 用独立资料：首次启动时从主资料复制（必须没有 Chrome 占用）。 */
@@ -126,27 +137,13 @@ if (bitBinding.needsAuthorization) {
   if (code !== 0) { console.error('比特窗口授权检查失败，账号任务未启动。'); await stop('failed'); process.exit(code); }
 }
 
+telemetry.stage('选择目标博主');
 let chosenTarget = target;
-if (!account.cloned && !chosenTarget) {
-  const positiveInt = (name: string, fallback: number) => {
-    const value = Number(process.env[name]);
-    return Number.isInteger(value) && value > 0 ? value : fallback;
-  };
-  const requiredPosts = Math.min(3, positiveInt('CLONE_TARGET_REQUIRED_POSTS', 2));
-  const minReplies = positiveInt('CLONE_TARGET_MIN_REPLIES', 50);
-  const minFollowers = positiveInt('CLONE_TARGET_MIN_FOLLOWERS', 1000);
-  const maxCandidates = positiveInt('CLONE_TARGET_MAX_CANDIDATES', 40);
-  const origin = `http://127.0.0.1:${process.env.PORT || 3000}`;
-  console.log('未指定 --target，使用 X API 搜索时尚相关博主。');
-  chosenTarget = await discoverFashionTarget({
-    accountId,
-    origin,
-    queries: parseFashionQueries(process.env.FASHION_SEARCH_QUERIES),
-    minReplies,
-    minFollowers,
-    requiredPosts,
-    maxCandidates,
-  });
+try {
+  if (!account.cloned && !(loopOnly && target)) chosenTarget = await chooseTarget(account.id);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
 }
 let resolvedTarget = resolveFlowTarget(account, chosenTarget);
 let resumeFollower = false;
@@ -165,10 +162,12 @@ if (loopOnly) {
 }
 if (account.cloned) {
   console.log(`已 clone 过，跳过 clone；持久化目标 @${resolvedTarget}`);
+} else if (!copyProfile) {
+  console.log(`本次未启用资料复制，跳过 clone，使用已选目标 @${resolvedTarget} 继续运行。`);
 } else {
   const profileName = resolvedTarget.toLowerCase();
   const cloneArgs = ['scripts/clone_user/clone_user.ts', resolvedTarget, profileName, ...(cookiePath ? ['--cookie', cookiePath] : [])];
-  const code = await run(cloneArgs);
+  const code = await run(cloneArgs, loginEnv);
   if (code !== 0) { console.error('clone 失败，停止流程'); process.exit(code); }
   account = readAccount();
   if (!account?.cloned) { console.error('clone 结束但账号未标记为已 clone，停止流程'); process.exit(1); }
@@ -177,33 +176,38 @@ if (account.cloned) {
 }
 
 
-outboxChild = spawn(process.execPath, ['scripts/follow/outbox-worker.ts', accountId, ...(confirmFollow ? ['--confirm-follow'] : [])], { cwd: process.cwd(), stdio: 'inherit' });
+outboxChild = spawn(process.execPath, ['scripts/follow/outbox-worker.ts', accountId, ...(confirmFollow ? ['--confirm-follow'] : [])], { cwd: process.cwd(), stdio: 'inherit', env: loginEnv });
 outboxChild.once('error', error => console.error(`关注 Outbox 子进程启动失败：${error.message}`));
 outboxChild.once('exit', (code, signal) => { outboxChild = null; if (!stopping) console.error(`关注 Outbox 已停止（code=${code}, signal=${signal}），队列保留。`); });
 
-if (process.env.X_ACTIVITY_APP_BEARER_TOKEN) {
-  const startActivity = () => {
+const startActivity = () => {
+  if (stopping || readAccount()?.invalid !== false) return;
+  activityChild = spawn(process.execPath, ['scripts/follow/follow-reply.ts', accountId, '--no-outbox'], { cwd: process.cwd(), stdio: 'inherit', env: loginEnv });
+  activityChild.once('error', error => console.error(`事件监听启动失败：${error.message}`));
+  activityChild.once('close', (code, signal) => {
+    activityChild = null;
     if (stopping) return;
-    activityChild = spawn(process.execPath, ['scripts/follow/follow-stream.ts', 'run', accountId, '--app'], { cwd: process.cwd(), stdio: 'inherit' });
-    activityChild.once('error', error => console.error(`关注事件子进程启动失败：${error.message}`));
-    activityChild.once('exit', (code, signal) => {
-      activityChild = null;
-      if (!stopping) console.error(`关注事件监听已停止（code=${code}, signal=${signal}）；请检查权限、订阅和日志。`);
-    });
-    console.log('关注事件监听子进程已启动。');
-  };
-  startActivity();
-} else console.error('未配置 X_ACTIVITY_APP_BEARER_TOKEN，关注事件监听未启动。');
+    console.error(`事件监听已停止（code=${code}, signal=${signal}），30 秒后重试。`);
+    activityRestartTimer = setTimeout(() => { activityRestartTimer = null; startActivity(); }, 30_000);
+  });
+  console.log(`${xApiEnabled() ? 'X API' : '网页回关与 WebSocket 私信'}监听子进程已启动。`);
+};
+startActivity();
 
 const mirrorArgs = ['scripts/mirror/mirror-loop.ts', resolvedTarget, accountId, '--no-reply-scheduler',
   ...(mirror === 'once' ? ['--backfill-only'] : [])];
 const startMirror = () => {
   if (stopping || mirror === 'none') return;
+  if (readAccount()?.invalid !== false) { void stop('suspended'); return; }
   mirrorChild = spawn(process.execPath, mirrorArgs, { cwd: process.cwd(), stdio: 'inherit' });
   mirrorChild.once('error', (error) => console.error(`mirror 子进程启动失败：${error.message}`));
   mirrorChild.once('exit', (code, signal) => {
     mirrorChild = null;
     if (stopping || mirror !== 'continuous') return;
+    if (code === X_API_CREDITS_EXIT) {
+      console.error('镜像已暂停，等待 X API 额度恢复。');
+      return;
+    }
     console.error(`mirror 子进程退出（code=${code ?? 'null'}, signal=${signal ?? 'null'}），5 秒后重启。`);
     restartTimer = setTimeout(() => { restartTimer = null; startMirror(); }, 5000);
   });
@@ -282,7 +286,9 @@ const processDueFollowerBatch = async (): Promise<boolean> => {
 };
 let scheduling = false;
 const processDueReplyJob = async () => {
-  if (stopping || replyChild || !mirrorStore || scheduling) return;
+  if (stopping) return;
+  if (readAccount()?.invalid !== false) { await stop('suspended'); return; }
+  if (replyChild || !mirrorStore || scheduling) return;
   scheduling = true;
   try {
   if (await processDueFollowerBatch()) return;
@@ -329,6 +335,52 @@ function loopArgs(blogger: string): string[] {
     ...(followersOnly || resumeFollower ? ['--follower-profile'] : []),
     ...(followersOnly ? ['--followers-only'] : []), ...(!followersOnly ? ['--no-followers'] : []), ...(language ? ['--language', language] : []), ...(evaluate ? ['--evaluate'] : []),
     ...(yes ? ['--yes'] : []), ...(postUrl ? ['--post', postUrl] : []), ...(resumeId ? ['--resume', resumeId] : [])];
+}
+
+async function chooseTarget(childId: number): Promise<string> {
+  const store = new AccountStore(dataDir);
+  try {
+    const client = new LocalFollowClient();
+    const reserved = loopOnly ? undefined : store.getCloneTarget(childId);
+    if (reserved && target && reserved.username.toLowerCase() !== target.toLowerCase())
+      throw new Error(`该账号已分配目标 @${reserved.username}，请继续使用已分配的目标。`);
+    const requested = reserved?.username ?? target;
+    if (requested) {
+      const id = xApiEnabled()
+        ? (await client.lookup(accountId, [{ username: requested }]))[requested.toLowerCase()]
+        : await withBrowserAccountTask(accountId, async (page, owner) => (await readBrowserProfile(page, owner, requested)).id);
+      if (!id || (reserved?.id && reserved.id !== id)) throw new Error(`无法核对博主 @${requested} 的数字 ID`);
+      if (id === accountId) throw new Error('目标博主与当前子账号相同');
+      if (store.reserveCloneTarget(childId, { id, username: requested })) return requested;
+      if (reserved) throw new Error(`无法继续使用已分配的目标 @${requested}`);
+      console.log(`指定目标 @${requested} 已有子账号，继续自动查找。`);
+    }
+    const positiveInt = (name: string, fallback: number) => {
+      const value = Number(process.env[name]);
+      return Number.isInteger(value) && value > 0 ? value : fallback;
+    };
+    console.log(`使用${xApiEnabled() ? ' X API ' : '浏览器'}搜索时尚相关博主。`);
+    const searchOptions = {
+      accountId,
+      origin: client.origin,
+      queries: parseFashionQueries(process.env.FASHION_SEARCH_QUERIES),
+      minReplies: positiveInt('CLONE_TARGET_MIN_REPLIES', 50),
+      minFollowers: positiveInt('CLONE_TARGET_MIN_FOLLOWERS', 1000),
+      requiredPosts: Math.min(3, positiveInt('CLONE_TARGET_REQUIRED_POSTS', 1)),
+      maxCandidates: positiveInt('CLONE_TARGET_MAX_CANDIDATES', 0),
+      isAvailable: (candidate: { id: string; username: string }) => loopOnly || !store.cloneTargetTaken(childId, candidate),
+      reserve: (candidate: { id: string; username: string }) => loopOnly || store.reserveCloneTarget(childId, candidate),
+    };
+    if (xApiEnabled()) return await discoverFashionTarget(searchOptions);
+    const circuit = new XPageCircuit(xPageScope(accountId));
+    try {
+      circuit.guard();
+      return await withBrowserAccountTask(accountId, (page, owner) => {
+        circuit.attach(page, 'discovery');
+        return discoverBrowserFashionTarget(page, owner, { ...searchOptions, guard: () => circuit.guard() });
+      });
+    } finally { circuit.close(); }
+  } finally { store.close(); }
 }
 
 async function run(args: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {

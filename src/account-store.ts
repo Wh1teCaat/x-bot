@@ -17,6 +17,7 @@ export type AccountRecord = {
   chromeReady: boolean;
   /** 是否已完成 OAuth 认证。 */
   authenticated: boolean;
+  invalid: boolean;
   accessToken: string | null;
   refreshToken: string | null;
   expiresAt: number | null;
@@ -60,6 +61,7 @@ type Row = {
   cloned: number;
   chrome_ready: number;
   authenticated: number;
+  invalid: number;
   access: string | null;
   refresh: string | null;
   expires_at: number | null;
@@ -71,6 +73,12 @@ type Row = {
   keywords: string | null;
 };
 
+type CloneTarget = { id: string | null; username: string };
+
+function sameCloneTarget(left: CloneTarget, right: CloneTarget): boolean {
+  return left.id && right.id ? left.id === right.id : left.username.toLowerCase() === right.username.toLowerCase();
+}
+
 const SCHEMA = `CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   uuid TEXT UNIQUE,
@@ -79,6 +87,7 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS accounts (
   cloned INTEGER NOT NULL DEFAULT 0,
   chrome_ready INTEGER NOT NULL DEFAULT 0,
   authenticated INTEGER NOT NULL DEFAULT 0,
+  invalid INTEGER NOT NULL DEFAULT 0,
   access TEXT,
   refresh TEXT,
   expires_at INTEGER,
@@ -89,6 +98,11 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS accounts (
   copied_at TEXT,
   keywords TEXT,
   updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clone_targets (
+  account_id INTEGER PRIMARY KEY REFERENCES accounts(id),
+  target_id TEXT UNIQUE,
+  username TEXT NOT NULL COLLATE NOCASE
 );`;
 
 export class AccountStore {
@@ -115,15 +129,24 @@ export class AccountStore {
 
   /** 为旧版数据库补齐后加的列；幂等。 */
   private migrateColumns() {
-    const existing = new Set((this.db.prepare("PRAGMA table_info(accounts)").all() as Array<{ name: string }>).map((row) => row.name));
-    const add = (name: string, ddl: string) => { if (!existing.has(name)) this.db.exec(`ALTER TABLE accounts ADD COLUMN ${ddl}`); };
-    add("copied_from_uuid", "copied_from_uuid TEXT");
-    add("copied_from_username", "copied_from_username TEXT");
-    add("copied_from_name", "copied_from_name TEXT");
-    add("copied_at", "copied_at TEXT");
-    add("keywords", "keywords TEXT");
-    add("xchat_pin", "xchat_pin TEXT");
-    add("xchat_pin_blocked", "xchat_pin_blocked INTEGER NOT NULL DEFAULT 0");
+    const columns = {
+      copied_from_uuid: 'TEXT', copied_from_username: 'TEXT', copied_from_name: 'TEXT', copied_at: 'TEXT',
+      keywords: 'TEXT', xchat_pin: 'TEXT', xchat_pin_blocked: 'INTEGER NOT NULL DEFAULT 0', invalid: 'INTEGER NOT NULL DEFAULT 0',
+    };
+    const existingColumns = () => new Set((this.db.prepare('PRAGMA table_info(accounts)').all() as { name: string }[]).map(row => row.name));
+    const initial = existingColumns();
+    if (Object.keys(columns).every(name => initial.has(name))) return;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = existingColumns();
+      for (const [name, type] of Object.entries(columns)) {
+        if (!existing.has(name)) this.db.exec(`ALTER TABLE accounts ADD COLUMN ${name} ${type}`);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   /** 惰性读取或创建加密密钥；仅在首次读写令牌时访问。 */
@@ -182,6 +205,7 @@ export class AccountStore {
       cloned: !!row.cloned,
       chromeReady: !!row.chrome_ready,
       authenticated: !!row.authenticated,
+      invalid: !!row.invalid,
       accessToken: row.access ? this.decrypt(row.access) : null,
       refreshToken: row.refresh ? this.decrypt(row.refresh) : null,
       expiresAt: row.expires_at,
@@ -197,6 +221,34 @@ export class AccountStore {
   getByUuid(uuid: string): AccountRecord | undefined {
     const row = this.db.prepare("SELECT * FROM accounts WHERE uuid=?").get(uuid) as Row | undefined;
     return row ? this.toRecord(row) : undefined;
+  }
+
+  markSuspended(uuid: string): void {
+    this.db.prepare('UPDATE accounts SET invalid=1, chrome_ready=0, updated_at=? WHERE uuid=? AND invalid=0')
+      .run(new Date().toISOString(), uuid);
+  }
+
+  isInvalid(uuid: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM accounts WHERE uuid=? AND invalid=1').get(uuid);
+  }
+
+  deleteInvalid(uuid: string): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('DELETE FROM clone_targets WHERE account_id IN (SELECT id FROM accounts WHERE uuid=? AND invalid=1)').run(uuid);
+      const result = this.db.prepare('DELETE FROM accounts WHERE uuid=? AND invalid=1').run(uuid);
+      this.db.exec('COMMIT');
+      return Boolean(result.changes);
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  updateTokens(uuid: string, tokens: { accessToken: string; refreshToken?: string; expiresAt: number; scope?: string }): boolean {
+    return Boolean(this.db.prepare('UPDATE accounts SET access=?, refresh=?, expires_at=?, scope=?, updated_at=? WHERE uuid=? AND invalid=0')
+      .run(this.encrypt(tokens.accessToken), tokens.refreshToken ? this.encrypt(tokens.refreshToken) : null,
+        tokens.expiresAt, tokens.scope ?? null, new Date().toISOString(), uuid).changes);
   }
 
   /** PIN 单独读取，避免随普通账号对象流入接口和日志。 */
@@ -227,8 +279,71 @@ export class AccountStore {
     return row ? this.toRecord(row) : undefined;
   }
 
+  getAuthorizedByUsername(username: string): AccountRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM accounts WHERE username=? COLLATE NOCASE AND uuid IS NOT NULL AND authenticated=1 ORDER BY invalid, id DESC')
+      .get(username) as Row | undefined;
+    return row ? this.toRecord(row) : undefined;
+  }
+
   list(): AccountRecord[] {
     return (this.db.prepare("SELECT * FROM accounts ORDER BY id").all() as Row[]).map((row) => this.toRecord(row));
+  }
+
+  getCloneTarget(accountId: number): CloneTarget | undefined {
+    return this.db.prepare("SELECT target_id AS id, username FROM clone_targets WHERE account_id=?")
+      .get(accountId) as CloneTarget | undefined;
+  }
+
+  cloneTargetTaken(accountId: number, { id, username }: CloneTarget): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM accounts WHERE cloned=1 AND accounts.id<>?
+        AND (copied_from_uuid=? OR ((copied_from_uuid IS NULL OR ? IS NULL) AND copied_from_username=? COLLATE NOCASE))
+      UNION ALL
+      SELECT 1 FROM clone_targets WHERE account_id<>?
+        AND (target_id=? OR ((target_id IS NULL OR ? IS NULL) AND username=?))
+      LIMIT 1
+    `).get(accountId, id, id, username, accountId, id, id, username));
+  }
+
+  /** 在一个写事务里检查并占用目标。中断后同一账号仍可继续原任务。 */
+  reserveCloneTarget(accountId: number, target: CloneTarget): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const account = this.db.prepare(
+        "SELECT uuid, cloned, copied_from_uuid, copied_from_username FROM accounts WHERE id=?",
+      ).get(accountId) as Pick<Row, "uuid" | "cloned" | "copied_from_uuid" | "copied_from_username"> | undefined;
+      if (!account) throw new Error("未找到需要分配 clone 目标的子账号");
+      const completed = account.cloned && account.copied_from_username
+        ? { id: account.copied_from_uuid, username: account.copied_from_username }
+        : undefined;
+      const current = this.getCloneTarget(accountId);
+      const available = (!target.id || target.id !== account.uuid) &&
+        (!current || sameCloneTarget(current, target)) &&
+        (!completed || sameCloneTarget(completed, target)) &&
+        !this.cloneTargetTaken(accountId, target);
+      if (available) {
+        this.db.prepare(`INSERT INTO clone_targets (account_id, target_id, username) VALUES (?,?,?)
+          ON CONFLICT(account_id) DO UPDATE SET target_id=COALESCE(excluded.target_id, clone_targets.target_id), username=excluded.username`)
+          .run(accountId, target.id, target.username);
+      }
+      this.db.exec("COMMIT");
+      return available;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** 核对远端资料后，按稳定的本地行 ID 保存 clone 来源，保留账号用户名。 */
+  completeClone(accountId: number, { name }: { name: string }): void {
+    const now = new Date().toISOString();
+    const result = this.db.prepare(`UPDATE accounts SET cloned=1,
+      copied_from_uuid=(SELECT target_id FROM clone_targets WHERE account_id=accounts.id),
+      copied_from_username=(SELECT username FROM clone_targets WHERE account_id=accounts.id),
+      copied_from_name=?, copied_at=?, updated_at=?
+      WHERE id=? AND EXISTS (SELECT 1 FROM clone_targets WHERE account_id=accounts.id)`)
+      .run(name, now, now, accountId);
+    if (!result.changes) throw new Error("未找到该账号的 clone 目标占用");
   }
 
   private getById(id: number): AccountRecord | undefined {
@@ -236,11 +351,14 @@ export class AccountStore {
     return row ? this.toRecord(row) : undefined;
   }
 
-  /** 按 uuid（优先，找不到再按 username）定位账号；未填写的字段保留原值或使用默认值。 */
+  /** 按 uuid 定位账号；初次写入 uuid 时可合并同名的未绑定记录。 */
   upsert(input: AccountInput): AccountRecord {
     let existing: AccountRecord | undefined;
     if (input.uuid != null) existing = this.getByUuid(input.uuid);
-    if (!existing) existing = this.getByUsername(input.username);
+    if (!existing && input.uuid != null) {
+      const row = this.db.prepare('SELECT * FROM accounts WHERE uuid IS NULL AND username=? COLLATE NOCASE').get(input.username) as Row | undefined;
+      if (row) existing = this.toRecord(row);
+    } else if (!existing) existing = this.getByUsername(input.username);
     const now = new Date().toISOString();
 
     if (existing) {
@@ -293,10 +411,15 @@ export class AccountStore {
   private migrateLegacy() {
     const encPath = join(this.dataDir, "accounts.enc");
     if (!existsSync(encPath)) return;
-    const count = (this.db.prepare("SELECT COUNT(*) AS c FROM accounts").get() as { c: number }).c;
-    if (count > 0) return;
-
+    const migrationDone = () => (this.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version > 0;
+    if (migrationDone()) return;
+    this.db.exec('BEGIN IMMEDIATE');
     try {
+      if (migrationDone()) { this.db.exec('COMMIT'); return; }
+      if (this.db.prepare('SELECT 1 FROM accounts LIMIT 1').get()) {
+        this.db.exec('PRAGMA user_version=1; COMMIT');
+        return;
+      }
       const blob = readFileSync(encPath);
       const decipher = createDecipheriv("aes-256-gcm", this.key(), blob.subarray(0, 12));
       decipher.setAuthTag(blob.subarray(12, 28));
@@ -319,7 +442,9 @@ export class AccountStore {
           scope: account.scope ?? null,
         });
       }
+      this.db.exec('PRAGMA user_version=1; COMMIT');
     } catch {
+      this.db.exec('ROLLBACK');
       // 迁移失败时保留旧文件，不阻断启动。
     }
   }

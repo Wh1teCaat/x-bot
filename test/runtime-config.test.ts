@@ -3,7 +3,15 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readRuntimeConfig, saveRuntimeConfig, validateConfig } from '../src/runtime-config.ts';
+import { readRuntimeConfig, saveRuntimeConfig, validateConfig, xApiEnabled } from '../src/runtime-config.ts';
+
+test('X API is opt-in and rejects ambiguous configuration', () => {
+  assert.equal(validateConfig({}).X_API_ENABLED, false);
+  for (const value of [undefined, 'false', '0']) assert.equal(xApiEnabled({ X_API_ENABLED: value }), false);
+  for (const value of ['true', '1', 'TRUE']) assert.equal(xApiEnabled({ X_API_ENABLED: value }), true);
+  assert.throws(() => xApiEnabled({ X_API_ENABLED: 'yes' }), /X_API_ENABLED/);
+  assert.throws(() => validateConfig({ X_API_ENABLED: 'true' }), /类型/);
+});
 
 test('TOML settings validate types, reject secrets and prevent lost updates', () => {
   const dir = mkdtempSync(join(tmpdir(), 'xbot-config-')); const path = join(dir, 'config.toml');
@@ -19,6 +27,9 @@ test('TOML settings validate types, reject secrets and prevent lost updates', ()
     assert.throws(() => validateConfig({ X_CLIENT_SECRET: 'secret' }), /不支持/);
     assert.throws(() => validateConfig({ X_AUTO_START_LOOP: 'false' }), /类型/);
     assert.throws(() => validateConfig({ MIRROR_POST_GAP_MIN_MS: 20000 }), /最大/);
+    assert.throws(() => validateConfig({ X_ACCOUNT_ACTION_GAP_MIN_MS: 4000 }), /最大操作间隔/);
+    assert.equal(validateConfig({}).X_ACCOUNT_ACTION_GAP_MIN_MS, 1000);
+    assert.equal(validateConfig({}).X_ACCOUNT_ACTION_GAP_MAX_MS, 3000);
     writeFileSync(path, '[runtime]\nPORT = nope');
     assert.throws(() => readRuntimeConfig(path));
   } finally { rmSync(dir, { recursive: true, force: true }); }

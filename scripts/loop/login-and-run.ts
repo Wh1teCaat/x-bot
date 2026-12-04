@@ -1,8 +1,9 @@
-import '../../src/runtime-config.ts';
+import { getTaskPage } from '../browser/task-pages.ts';
+import { xApiEnabled } from '../../src/runtime-config.ts';
 import { monitorProcess } from '../../src/runtime-monitor.ts';
 /** 前台登录账号并使用相同资料启动单轮任务。 */
 
-import { chromium } from 'playwright';
+import { chromium, type BrowserContext } from 'playwright';
 import { spawn } from 'node:child_process';
 import { access, mkdir, open, readFile, unlink, writeFile, rename } from 'node:fs/promises';
 import { constants, existsSync } from 'node:fs';
@@ -10,13 +11,14 @@ import { createServer } from 'node:net';
 import { resolve, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createInterface } from 'node:readline';
-import { accountReadiness } from '../account/account-readiness.ts';
+import { accountReadiness, readBrowserAccountPath } from '../account/account-readiness.ts';
 import { cookieFileCandidates, defaultCookiePath, loadCookieJar, type CookieJar } from '../browser/cookies.ts';
 import { fingerprintFor } from '../browser/fingerprint.ts';
 import { AccountStore } from '../../src/account-store.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { FollowerCheckpoints } from '../browser/follower-batch.ts';
 import { XPageCircuit } from '../browser/x-page-circuit.ts';
+import { xPageScope } from '../browser/x-page-scope.ts';
 import { acquireBrowserSlot, type BrowserSlotRelease } from '../browser/browser-slots.ts';
 import { prepareRuntimeProfile } from '../browser/runtime-profile.ts';
 import { downloadExtension } from '../browser/download-extension.ts';
@@ -25,10 +27,13 @@ import { EXPORTER24_EXTENSION_ID } from '../browser/exporter24.ts';
 import { ensureCommentCratePermission } from '../browser/commentcrate-permission.ts';
 import { prepareInstrumentedExporter } from '../browser/exporter-instrumentation.ts';
 import { ensureBitBinding } from '../browser/bitbrowser-binding.ts';
+import { requireActiveAccount } from '../account/account-status.ts';
+import { actionDelay, pageAction } from '../browser/action-delay.ts';
 
 const args = process.argv.slice(2);
 const accountId = args[0];
 if (/^\d{1,19}$/.test(accountId || '')) {
+  requireActiveAccount(accountId);
   await ensureBitBinding(accountId);
   const child = spawn(process.execPath, ['scripts/loop/bitbrowser-login-and-run.ts', ...args], { cwd: process.cwd(), stdio: 'inherit', env: process.env });
   const forwardStop = (signal: NodeJS.Signals) => { if (child.exitCode === null) child.kill(signal); };
@@ -60,7 +65,8 @@ const lockPath = join(root, `${accountId}${profileSuffix}.lock`);
 const defaultBrowserRoot = join(homedir(), 'Library', 'Caches', 'ms-playwright');
 const bundledPath = chromium.executablePath();
 const executable = process.env.X_BROWSER_EXECUTABLE || bundledPath.replace(defaultBrowserRoot, resolve('.data/playwright-browsers'));
-let lockOwned = false, loginBrowser, context, worker, store;
+let lockOwned = false, loginBrowser, worker, store;
+let context: BrowserContext | undefined;
 let pageCircuit: XPageCircuit | undefined;
 let releaseBrowserSlot: BrowserSlotRelease | undefined;
 let runtimeProfile: Awaited<ReturnType<typeof prepareRuntimeProfile>> | undefined;
@@ -118,7 +124,7 @@ try {
   const username = account?.user?.username;
   if (!username || !/^[A-Za-z0-9_]{1,15}$/.test(username)) throw new Error(`未找到账号 ${accountId}，请先在 ${origin} 完成 X 授权`);
   const scopes = (account.scope || '').split(/\s+/);
-  if (!scopes.includes('users.read') || !scopes.includes('follows.write')) throw new Error('账号缺少读取或关注授权，请重新授权');
+  if (xApiEnabled() && (!scopes.includes('users.read') || !scopes.includes('follows.write'))) throw new Error('账号缺少读取或关注授权，请重新授权');
   await access(executable, constants.X_OK).catch(() => { throw new Error('未安装 Playwright Chromium；请运行 PLAYWRIGHT_BROWSERS_PATH=.data/playwright-browsers npx playwright install --no-shell chromium'); });
   await mkdir(root, { recursive: true, mode: 0o700 });
   await acquireLock();
@@ -221,7 +227,7 @@ async function runFollowerLoop() {
     : '正在用 Playwright 打开该账号的浏览器资料并执行任务……');
   const headless = /^(1|true|yes)$/i.test(process.env.X_HEADLESS || '');
   if (headless) console.log('X_HEADLESS=1：浏览器以无界面模式启动。');
-  pageCircuit = new XPageCircuit();
+  pageCircuit = new XPageCircuit(xPageScope(accountId));
   context = await chromium.launchPersistentContext(profile, {
     headless, executablePath: executable,
     // 正式版 Chrome 158 在 --no-sandbox 下会在启动约 15 秒后清除商店安装的扩展
@@ -232,17 +238,19 @@ async function runFollowerLoop() {
     locale: fp.locale, timezoneId: fp.timezoneId, viewport: fp.viewport, screen: fp.screen, colorScheme: fp.colorScheme,
     extraHTTPHeaders: { 'Accept-Language': fp.acceptLanguage },
   });
-  pageCircuit.attach(context);
   const xBlockedAtStartup = pageCircuit.isBlocked();
   if (xBlockedAtStartup && checkOnly) throw new Error('X 页面熔断中，暂不能检查登录状态');
   if (xBlockedAtStartup) {
     console.log('X 页面熔断中，跳过启动时的页面读取，交由采集调度器执行冷却和恢复探测。');
   } else if (needsCheck) {
     if (cookieJar) await context.addCookies(cookieJar.cookies);
-    const page = context.pages()[0] || await context.newPage();
+    const page = await getTaskPage(context, 'main');
+    pageCircuit.attach(page, 'login');
+    await actionDelay(page);
+    if (stopping) throw new Error('已取消');
     pageCircuit.guard(); await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30000 });
     pageCircuit.guard();
-    const href = await page.getByTestId('AppTabBar_Profile_Link').getAttribute('href', { timeout: 10000 }).catch(() => null);
+    const href = await readBrowserAccountPath(page, 10000);
     const readiness = accountReadiness(href, username, false);
     if (readiness === 'login') {
       if (cookieJar) throw new Error(`cookie 无效或已过期（${cookiePath}），请从已登录 @${username} 的浏览器重新导出 auth_token 与 ct0；删除该文件则回到手动登录`);
@@ -261,25 +269,30 @@ async function runFollowerLoop() {
       console.log('账号登录 Cookie 已独立保存。');
     }
     if (!followerLoop && !forwarded.includes('--followers-only')) {
-      const helper = await context.newPage();
+      const helper = await pageAction(() => context.newPage());
       try {
-        await helper.goto('chrome-extension://haaahmifcccbgagmopbhbkgabgblmcbl/popup/popup.html', { timeout: 5000 });
+        await pageAction(() => helper.goto('chrome-extension://haaahmifcccbgagmopbhbkgabgblmcbl/popup/popup.html', { timeout: 5000 }), helper);
         await ensureCommentCratePermission(helper, { headless });
       } catch (error) {
         throw new Error(`CommentCrate 未就绪：${error.message}`);
-      } finally { await helper.close().catch(() => {}); }
+      } finally { await pageAction(() => helper.close()).catch(() => {}); }
     }
     store.upsert({ uuid: accountId, username, chromeReady: true });
   } else {
     // 就绪账号不再走登录检查；先把初始 about:blank 打开成 X 主页，
     // 避免任务因限流冷却或立即失败时，窗口一直停在空白页。
-    const blank = context.pages().find(page => page.url() === 'about:blank');
+    const blank = await getTaskPage(context, 'main');
+    pageCircuit.attach(blank, 'login');
     pageCircuit.guard();
-    if (blank) await blank.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30000 })
+    if (blank.url() === 'about:blank') await pageAction(() => {
+      pageCircuit.guard();
+      return blank.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30000 });
+    }, blank)
       .catch(error => console.warn(`浏览器未能打开 X 主页：${error.message}`));
     pageCircuit.guard();
   }
   if (stopping) throw new Error('已取消');
+  pageCircuit.detach();
   if (checkOnly) {
     console.log('登录与插件检查通过；--check-only 未执行任务，也未发送关注请求。');
   } else if (followerLoop) {
