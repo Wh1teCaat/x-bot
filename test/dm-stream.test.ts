@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ensureDmSubscription, ensureMessageSubscription, parseDmEvents, parseChatEvent, receiveFollowEvents } from '../scripts/follow/activity-stream.ts';
+import { ensureFollowSubscription, ensureDmSubscription, ensureMessageSubscription, parseDmEvents, parseChatEvent, receiveFollowEvents } from '../scripts/follow/activity-stream.ts';
 
 const event = { event_type: 'dm.received', event_uuid: 'delivery-1', filter: { user_id: '1' }, payload: { direct_message_events: [
   { type: 'message_create', id: '99', message_create: { sender_id: '2', target: { recipient_id: '1' }, message_data: { text: 'hello' } } },
@@ -65,4 +65,25 @@ test('DM subscription reuses existing subscription or creates a private DM subsc
   await ensureDmSubscription(api, '42', userApi);
   assert.equal(calls.length, 1);
   assert.equal(creationCalls.length, 1);
+});
+
+test('follow subscriptions list with the app client and create only missing subscriptions with the user client', async () => {
+  const subscription = { event_type: 'follow.follow', filter: { user_id: '42', qualifiers: { direction: 'inbound' } } };
+  let created = false;
+  const list = async (path: string, init?: RequestInit) => {
+    assert.equal(path, '/subscriptions?user_id=42');
+    assert.equal(init?.method, undefined);
+    return Response.json({ data: created ? [subscription] : [] });
+  };
+  const create = async (path: string, init?: RequestInit) => {
+    assert.equal(created, false);
+    assert.equal(path, '/subscriptions');
+    assert.equal(init?.method, 'POST');
+    assert.deepEqual(JSON.parse(String(init.body)).filter, subscription.filter);
+    created = true;
+    return Response.json({ data: { id: '1' } });
+  };
+  await ensureFollowSubscription(list, '42', create);
+  assert.equal(created, true);
+  assert.equal(await ensureFollowSubscription(list, '42', create), '已有关注事件订阅。');
 });

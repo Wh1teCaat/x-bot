@@ -3,16 +3,22 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { DatabaseSync } from 'node:sqlite';
+import { AccountStore } from '../src/account-store.ts';
 
 test("multi-account PKCE, persistence, refresh and follower pagination", async () => {
   let tokenCalls = 0;
   let challenge = "";
+  let suspended = false;
+  let bitOpen = true;
+  let rejectBitDelete = true;
+  let createdBitWindow: { name: string; userName: string; password: string; faSecretKey: string } | undefined;
+  const bitActions: string[] = [];
   const calls: string[] = [];
   const mock = createServer(async (req, res) => {
     const url = new URL(req.url!, "http://localhost");
@@ -56,12 +62,22 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
       }
     } else if (url.pathname === "/2/users/me") {
       const id = req.headers.authorization === "Bearer access2" ? "2" : "1";
+      if (id === '2' && suspended) {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ errors: [{ code: 64, message: 'Your account is suspended.' }] }));
+        return;
+      }
       res.end(
         JSON.stringify({
           data: { id, username: `user${id}`, name: `User ${id}` },
         }),
       );
     } else if (url.pathname === "/2/users/search") {
+      if (url.searchParams.get('query') === 'أزياء عربية') {
+        assert.equal(req.headers.authorization, 'Bearer new1');
+        res.end(JSON.stringify({ data: [{ id: '55', username: 'arabFashion' }] }));
+        return;
+      }
       if (url.searchParams.get("query") === "arab") {
         assert.equal(url.searchParams.get("max_results"), "10");
         assert.match(url.searchParams.get("user.fields")!, /public_metrics/);
@@ -116,8 +132,15 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
         res.end(JSON.stringify({ data: [{ lang: "en" }] }));
       }
     } else if (url.pathname === "/2/users/by") {
+      if (suspended && req.headers.authorization === 'Bearer access2') {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ detail: 'The user used for authentication is suspended' }));
+        return;
+      }
       assert.equal(url.searchParams.get("usernames"), "alice,bob");
-      res.end(JSON.stringify({ data: [{ id: "123", username: "alice" }, { id: "124", username: "bob" }] }));
+      const metrics = url.searchParams.get("user.fields") === "public_metrics"
+        ? { public_metrics: { followers_count: 28, following_count: 0 } } : {};
+      res.end(JSON.stringify({ data: [{ id: "123", username: "alice", ...metrics }, { id: "124", username: "bob" }] }));
     } else if (url.pathname === "/2/users/1/following" && req.method === "GET") {
       assert.equal(url.searchParams.get("max_results"), "1000");
       res.end(JSON.stringify({ data: [{ id: "111" }], meta: { result_count: 1 } }));
@@ -127,7 +150,10 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
       let body = "";
       for await (const chunk of req) body += chunk;
       const { target_user_id } = JSON.parse(body);
-      if (target_user_id === "429") {
+      if (target_user_id === "402") {
+        res.statusCode = 402;
+        res.end(JSON.stringify({ detail: "credits depleted" }));
+      } else if (target_user_id === "429") {
         res.statusCode = 429;
         res.setHeader("retry-after", "20");
         res.end(JSON.stringify({ title: "Too Many Requests" }));
@@ -174,6 +200,35 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
     } else if (url.pathname === "/2/tweets/777") {
       assert.equal(req.headers.authorization, "Bearer new1");
       res.end(JSON.stringify({ data: { id: "777" }, includes: { media: [{ media_key: "k1", type: "photo", url: "https://pbs.twimg.com/media/foo.jpg" }, { media_key: "k2", type: "video" }] } }));
+    } else if (url.pathname === '/2/users/666/tweets') {
+      res.statusCode = 403;
+      res.end(JSON.stringify({ errors: [{ code: 63, message: 'User has been suspended.', resource_id: '666' }] }));
+    } else if (url.pathname === '/health') {
+      res.end('{}');
+    } else if (url.pathname.startsWith('/browser/')) {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const params = JSON.parse(body);
+      if (url.pathname === '/browser/update') {
+        createdBitWindow = params;
+        res.end(JSON.stringify({ success: true, data: { id: 'created-window' } }));
+        return;
+      }
+      if (url.pathname === '/browser/detail' && params.id === 'created-window') {
+        res.end(JSON.stringify({ success: true, data: createdBitWindow }));
+        return;
+      }
+      if (url.pathname === '/browser/pids/alive') {
+        res.end(JSON.stringify({ success: true, data: bitOpen && params.ids.includes('window2') ? { window2: 1234 } : {} }));
+        return;
+      }
+      bitActions.push(`${url.pathname}/${params.id}`);
+      if (url.pathname === '/browser/close') bitOpen = false;
+      if (url.pathname === '/browser/delete' && params.id === 'already-gone') {
+        res.end(JSON.stringify({ success: false, msg: '服务调用成功，但没有找到相应数据！' }));
+        return;
+      }
+      res.end(JSON.stringify({ success: url.pathname !== '/browser/delete' || !rejectBitDelete }));
     } else if (url.pathname === "/2/users/77/tweets") {
       assert.equal(req.headers.authorization, "Bearer new1");
       assert.equal(url.searchParams.get("max_results"), "100");
@@ -218,6 +273,7 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
       X_TEST_AUTH_BASE: `http://127.0.0.1:${mockPort}`,
       X_TEST_DATA_DIR: dir,
       X_STREAM_BEARER_TOKEN: "app-stream-token",
+      BITBROWSER_API_URL: `http://127.0.0.1:${mockPort}`,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -324,6 +380,26 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
 
     // Cookie 导入页与本地导入接口。
     assert.equal((await fetch(`${base}/cookies`)).status, 200);
+    const loginTest = `${base}/api/browser/login-test`;
+    const invalidLogin = JSON.stringify({ credentials: 'Alice----fixture-password----654321' });
+    assert.equal((await fetch(loginTest, { method: 'POST', headers: { ...settingsHeaders, Origin: 'https://example.org' }, body: invalidLogin })).status, 403);
+    const badLogin = await fetch(loginTest, { method: 'POST', headers: settingsHeaders, body: invalidLogin });
+    assert.equal(badLogin.status, 400);
+    assert.match(await badLogin.text(), /^\{"error":"2FA 请填写 Base32[^"0-9]+"\}$/);
+    const createWindow = `${base}/api/browser/create-window`;
+    const fixture = { userName: 'Alice', password: 'fixture----password', faSecretKey: 'JBSWY3DPEHPK3PXP' };
+    const bitRequest = { method: 'POST', headers: settingsHeaders, body: JSON.stringify({ credentials: `@${fixture.userName}----${fixture.password}----${fixture.faSecretKey.toLowerCase()}` }) };
+    assert.equal((await fetch(createWindow, { ...bitRequest, headers: { ...settingsHeaders, Origin: 'https://example.org' } })).status, 403);
+    assert.equal((await fetch(createWindow, { ...bitRequest, body: invalidLogin })).status, 400);
+    assert.equal(createdBitWindow, undefined);
+    const created = await fetch(createWindow, bitRequest);
+    assert.equal(created.status, 201);
+    const createdResult = await created.json() as any;
+    assert.match(createdResult.name, /^x-bot-x-alice-[a-f0-9]{8}$/);
+    assert.deepEqual(createdResult, { id: 'created-window', name: createdResult.name, verified: true, message: '窗口已创建，三项凭据已核对。' });
+    assert.equal(createdBitWindow?.userName, fixture.userName);
+    assert.equal(createdBitWindow?.password, fixture.password);
+    assert.equal(createdBitWindow?.faSecretKey, fixture.faSecretKey);
     const cookieStatus = await fetch(`${base}/api/cookies`, { headers: header });
     assert.equal(cookieStatus.status, 200);
     assert.equal(((await cookieStatus.json()) as any).accounts.every((item: any) => item.hasCookie === false), true);
@@ -359,7 +435,9 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
     assert.equal((await fetch(`${base}/api/accounts/1/users/1/follow`, { method: "POST", headers: followHeaders })).status, 400);
     const noScope = await fetch(`${base}/api/accounts/2/users/123/follow`, { method: "POST", headers: followHeaders });
     assert.equal(noScope.status, 403);
-    assert.match((await noScope.json() as any).error, /重新授权/);
+    const scopeError = await noScope.json() as { error: string; code: string };
+    assert.match(scopeError.error, /重新授权/);
+    assert.equal(scopeError.code, 'follow_api_unavailable');
     const followResponse = await fetch(followPath, { method: "POST", headers: followHeaders });
     assert.equal(followResponse.status, 200);
     assert.equal((await followResponse.json() as any).data.pending_follow, true);
@@ -370,7 +448,16 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
     const lookup = await fetch(`${base}/api/accounts/1/users/by?usernames=alice%2Cbob`, { headers: header });
     assert.equal(lookup.status, 200);
     assert.equal(((await lookup.json()) as any).data.length, 2);
+    const metrics = await fetch(`${base}/api/accounts/1/users/by?usernames=alice%2Cbob&user.fields=public_metrics`, { headers: header });
+    assert.equal(metrics.status, 200);
+    assert.deepEqual(((await metrics.json()) as any).data[0].public_metrics, { followers_count: 28, following_count: 0 });
     assert.equal((await fetch(`${base}/api/accounts/1/users/by?usernames=bad%2Fname`, { headers: header })).status, 400);
+    const creditsPath = `${base}/api/accounts/1/users/402/follow`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const rejected = await fetch(creditsPath, { method: "POST", headers: followHeaders });
+      assert.equal(rejected.status, 402);
+      assert.match((await rejected.json() as any).error, /credits depleted/);
+    }
     const rateLimited = await fetch(`${base}/api/accounts/1/users/429/follow`, { method: "POST", headers: followHeaders });
     assert.equal(rateLimited.status, 429);
     assert.equal(rateLimited.headers.get("retry-after"), "20");
@@ -458,6 +545,10 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
     assert.equal(languageOnlyResult.local_filter.location_matched_count, 6);
     assert.equal(languageOnlyResult.local_filter.language_matched_count, 1);
 
+    const arabicSearch = await fetch(`${base}/api/accounts/1/search?${new URLSearchParams({ query: 'أزياء عربية' })}`, { headers: header });
+    assert.equal(arabicSearch.status, 200);
+    assert.equal(((await arabicSearch.json()) as any).data[0].username, 'arabFashion');
+
     const invalidSearch = await fetch(
       `${base}/api/accounts/1/search?query=%E4%B8%AD%E6%96%87`,
       { headers: header },
@@ -497,6 +588,7 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
     assert.equal((await fetch(`${base}/api/accounts/2/tweets`, { method: "POST", headers: followHeaders, body: JSON.stringify({ text: "mirror me" }) })).status, 403);
     assert.equal((await fetch(`${base}/api/accounts/1/tweets`, { method: "POST", headers: followHeaders, body: JSON.stringify({ text: "" }) })).status, 400);
     assert.equal((await fetch(`${base}/api/accounts/1/tweets`, { method: "POST", headers: followHeaders, body: JSON.stringify({ text: "x".repeat(281) }) })).status, 400);
+    assert.equal((await fetch(`${base}/api/accounts/1/tweets`, { method: "POST", headers: followHeaders, body: JSON.stringify({ text: "한".repeat(141) }) })).status, 400);
     const posted = await fetch(`${base}/api/accounts/1/tweets`, { method: "POST", headers: { ...followHeaders, "Content-Type": "application/json" }, body: JSON.stringify({ text: "mirror me" }) });
     assert.equal(posted.status, 200);
     assert.equal(((await posted.json()) as any).data.id, "5000");
@@ -535,6 +627,51 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
     const tweetMedia = await fetch(`${base}/api/accounts/1/tweets/777/media`, { headers: header });
     assert.equal(tweetMedia.status, 200);
     assert.deepEqual(((await tweetMedia.json()) as any).data.images, ["https://pbs.twimg.com/media/foo.jpg"]);
+
+    const browserOrigin = `http://127.0.0.1:${mockPort}`;
+    const bindings = { '1': { windowId: 'window2', apiUrl: browserOrigin }, '2': { windowId: 'window1', apiUrl: browserOrigin } };
+    writeFileSync(join(dir, 'bitbrowser-bindings.json'), JSON.stringify({ version: 1, accounts: bindings }));
+    writeFileSync(join(dir, 'bitbrowser-window-owners.json'), JSON.stringify({ version: 1, windows: { window1: { owner: '1' }, window2: { owner: '2' }, 'already-gone': { owner: '2' } } }));
+    writeFileSync(join(dir, 'bitbrowser-pool.json'), JSON.stringify({ version: 1, origin: browserOrigin, slots: [{ id: 'window1' }, { id: 'window2' }] }));
+    const usernameUrl = `${base}/api/accounts/by-username/USER2`;
+    const lookupBrowser = async () => await (await fetch(`${usernameUrl}/browser-status`, { headers: header })).json() as any;
+    assert.equal((await fetch(`${usernameUrl}/browser-status`)).status, 403);
+    assert.equal((await fetch(`${base}/api/accounts/by-username/unknown/browser-status`, { headers: header })).status, 404);
+    assert.equal((await lookupBrowser()).windowStatus, 'open');
+    const savePin = (pin: string | null) => fetch(`${usernameUrl}/xchat-pin`, { method: 'POST', headers: header, body: JSON.stringify({ pin }) });
+    assert.equal((await savePin('0042')).status, 200);
+    const storedPin = new AccountStore(dir);
+    assert.equal(storedPin.getXChatPin('2'), '0042');
+    assert.equal(storedPin.getXChatPin('1'), '4826');
+    storedPin.close();
+    assert.equal((await lookupBrowser()).hasXChatPin, true);
+    assert.equal(JSON.stringify(await lookupBrowser()).includes('0042'), false);
+    assert.equal((await savePin(null)).status, 200);
+    assert.equal((await lookupBrowser()).hasXChatPin, false);
+
+    assert.equal((await fetch(`${base}/api/accounts/1/users/666/tweets`, { headers: header })).status, 403);
+    const remove = (id: string, headers = header) => fetch(`${base}/api/console/${id}`, { method: 'DELETE', headers });
+    assert.equal((await remove('1')).status, 409);
+    suspended = true;
+    const rejected = await fetch(`${base}/api/accounts/2/users/by?usernames=alice`, { headers: header });
+    assert.equal(rejected.status, 409);
+    assert.equal(((await rejected.json()) as any).code, 'account_suspended');
+    const callsAfterSuspension = calls.length;
+    assert.equal((await fetch(`${base}/api/accounts/2/me`, { headers: header })).status, 409);
+    assert.equal(calls.length, callsAfterSuspension);
+    assert.equal((await lookupBrowser()).invalid, true);
+    assert.equal((await fetch(`${base}/api/console/2/start`, { method: 'POST', headers: startHeaders, body: JSON.stringify({ confirm: true }) })).status, 409);
+    assert.equal((await remove('2', {} as typeof header)).status, 403);
+    assert.equal((await remove('2')).status, 502);
+    assert.equal((await lookupBrowser()).invalid, true);
+    rejectBitDelete = false;
+    const removed = await remove('2');
+    assert.equal(removed.status, 200);
+    assert.equal(((await removed.json()) as any).deletedWindows, 1);
+    assert.deepEqual(bitActions, ['/browser/close/window2', '/browser/delete/window2', '/browser/delete/window2', '/browser/delete/already-gone']);
+    assert.equal((await fetch(`${base}/api/console/2`, { headers: header })).status, 404);
+    assert.equal((await fetch(`${base}/api/console/1`, { headers: header })).status, 200);
+    assert.deepEqual(JSON.parse(readFileSync(join(dir, 'bitbrowser-pool.json'), 'utf8')).slots, [{ id: 'window1' }]);
   } finally {
     child.kill();
     mock.close();

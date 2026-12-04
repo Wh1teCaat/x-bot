@@ -3,12 +3,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { selectCookieAccounts } from '../scripts/loop/auto-select.ts';
 
-test('selects only authenticated accounts with a cookie file', () => {
+test('selects only active authenticated accounts with a cookie file', () => {
   const accounts = [
     { id: 1, uuid: '111', username: 'a', authenticated: true },
     { id: 2, uuid: '222', username: 'b', authenticated: true },
     { id: 3, uuid: '333', username: 'c', authenticated: false },
     { id: 4, uuid: null, username: 'd', authenticated: true },
+    { id: 5, uuid: '555', username: 'e', authenticated: true, invalid: true },
   ] as any;
-  assert.deepEqual(selectCookieAccounts(accounts, (id) => id === '111' || id === '333').map((a) => a.uuid), ['111']);
+  assert.deepEqual(selectCookieAccounts(accounts, (id) => ['111', '333', '555'].includes(id)).map((a) => a.uuid), ['111']);
 });

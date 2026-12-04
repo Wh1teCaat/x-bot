@@ -7,9 +7,11 @@ import {
 } from '../scripts/browser/exporter24.ts';
 
 test('reads the two counts from the exporter24 result card', async () => {
+  const events: string[] = [];
   const page = {
-    bringToFront: async () => {},
-    locator: () => ({ first: () => ({ fill: async () => {}, press: async () => {} }) }),
+    waitForTimeout: async () => { events.push('wait'); },
+    bringToFront: async () => { events.push('focus'); },
+    locator: () => ({ first: () => ({ fill: async () => { events.push('fill'); }, press: async () => { events.push('press'); } }) }),
     getByText: (pattern: RegExp) => ({ first: () => (
       pattern.source.includes('alice')
         ? { waitFor: async () => {} }
@@ -25,11 +27,13 @@ test('reads the two counts from the exporter24 result card', async () => {
   const oldToken = process.env.X_EXPORT_TOKEN;
   delete process.env.X_EXPORT_TOKEN;
   try { assert.deepEqual(await readExporter24Counts(page as any, 'alice'), { followers: 80500, following: 90 }); } finally { if (oldToken !== undefined) process.env.X_EXPORT_TOKEN = oldToken; }
+  assert.deepEqual(events, ['wait', 'focus', 'wait', 'fill', 'wait', 'fill', 'wait', 'press']);
 });
 
 test('returns null when the extension page cannot be opened', async () => {
   const context = {
     newPage: async () => ({
+      waitForTimeout: async () => {},
       goto: async () => { throw new Error('extension not installed'); },
       close: async () => {},
     }),
@@ -46,14 +50,17 @@ test('detects the 5-star review, sign-in and credits gates', () => {
 
 test('logs in before use even when no gate is shown and reuses the verified session', async () => {
   let stored: any = null, exchanges = 0, reloads = 0;
+  const context = {};
   const page = {
+    context: () => context,
     locator: () => ({ innerText: async () => 'Export Follower/Following Profiles' }),
+    waitForTimeout: async () => {},
     evaluate: async (_fn: any, arg: any) => typeof arg === 'string' ? stored : (stored = arg.value),
     reload: async () => { reloads++; },
   };
   const options = { token: 'login-code', exchange: async () => { exchanges++; return { name: 'Alice', email: 'a@example.com', avatar: '', token: 'session' }; } };
   assert.equal(await ensureExporter24Auth(page as any, undefined, options), 'logged-in');
-  assert.equal(await ensureExporter24Auth(page as any, undefined, options), 'already');
+  assert.equal(await ensureExporter24Auth({ ...page } as any, undefined, options), 'already');
   assert.equal(exchanges, 1);
   assert.equal(reloads, 1);
 });
@@ -62,8 +69,11 @@ test('logs in with X_EXPORT_TOKEN when the 5-star gate is shown', async () => {
   let stored: any = { name: 'Old', email: 'old@example.com', avatar: '', token: 'old-token' };
   let reloads = 0;
   let exchanged = '';
+  const context = {};
   const page = {
+    context: () => context,
     locator: () => ({ innerText: async () => '🎉 Special Offer! 🎉 Leave us a 5-star review and get unlimited exports for free!' }),
+    waitForTimeout: async () => {},
     evaluate: async (_fn: any, arg: any) => {
       if (typeof arg === 'string') return stored;
       stored = arg.value;
@@ -94,6 +104,7 @@ test('writes the exchanged account into extension storage and reloads the page',
   let stored: any = null;
   let reloads = 0;
   const page = {
+    waitForTimeout: async () => {},
     evaluate: async (_fn: any, arg: any) => {
       if (typeof arg === 'string') return stored;
       stored = arg.value;
@@ -145,7 +156,10 @@ test('logs in and retries a blocked count read with the configured token', async
   let body = '🎉 Special Offer! 🎉 Leave us a 5-star review and get unlimited exports for free!';
   let loggedIn = false;
   let reloads = 0;
+  const context = {};
   const page = {
+    context: () => context,
+    waitForTimeout: async () => {},
     bringToFront: async () => {},
     locator: (selector: string) => selector === 'body'
       ? { innerText: async () => body }

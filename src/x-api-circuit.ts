@@ -1,6 +1,12 @@
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
+export const X_API_CREDITS_EXIT = 78;
+
+export function xApiCreditsDepleted(error: unknown): boolean {
+  return (error as { status?: number } | null)?.status === 402;
+}
+
 /** 按令牌和接口隔离 X API 熔断；令牌只以哈希参与定位。 */
 export class XApiCircuit {
   constructor(db: DatabaseSync, now = Date.now) {

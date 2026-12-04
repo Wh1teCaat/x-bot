@@ -5,6 +5,7 @@ import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { profileCountsFromText, type ProfileCounts } from '../replies/profile-counts.ts';
 import { ExporterTransientError } from './exporter-retry.ts';
+import { actionDelay, pageAction } from './action-delay.ts';
 
 export const EXPORTER24_EXTENSION_ID =
   process.env.X_EXPORTER24_EXTENSION_ID || 'ebcejikneofoobengkjlojmbohgjacne';
@@ -83,18 +84,19 @@ export async function exchangeExporter24Token(code: string): Promise<Exporter24U
 
 /** 把账号写入扩展存储并重新加载扩展页，等价于扩展的 “sign with token” 登录。 */
 export async function loginExporter24(page: Page, user: Exporter24User): Promise<void> {
+  await actionDelay(page);
   await page.evaluate(async ({ key, value }) => {
     const chrome = (globalThis as any).chrome;
     if (!chrome?.storage?.sync) throw new Error('扩展存储不可用');
     await chrome.storage.sync.set({ [key]: value });
   }, { key: EXPORTER24_USER_KEY, value: user });
-  await page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 });
+  await pageAction(() => page.reload({ waitUntil: 'domcontentloaded', timeout: 15000 }), page);
   const stored = await readExporter24User(page);
   if (stored?.token !== user.token) throw new Error('exporter24 登录未生效');
 }
 
-/** 每个页面首次使用前用配置的令牌登录；出现门槛时重新登录。 */
-const authenticatedPages = new WeakMap<Page, { code: string; session: string }>();
+/** 同一浏览器上下文复用已确认的扩展会话；出现门槛时重新登录。 */
+const authenticatedContexts = new WeakMap<BrowserContext, { code: string; session: string }>();
 export async function ensureExporter24Auth(
   page: Page,
   guard: () => void | Promise<void> = () => {},
@@ -107,13 +109,14 @@ export async function ensureExporter24Auth(
     const reason = gate === 'review' ? '要求 5 星评价' : gate === 'credits' ? '额度不足' : '需要登录';
     throw new Error(`exporter24 ${reason}；请在 .env 配置 X_EXPORT_TOKEN 以自动登录`);
   }
-  const cached = authenticatedPages.get(page);
+  const context = page.context();
+  const cached = authenticatedContexts.get(context);
   if (!gate && cached?.code === token && (await readExporter24User(page))?.token === cached.session) return 'already';
   await guard();
   const user = await (options.exchange ?? exchangeExporter24Token)(token);
   const current = await readExporter24User(page);
   if (gate || current?.token !== user.token) await loginExporter24(page, user);
-  authenticatedPages.set(page, { code: token, session: user.token });
+  authenticatedContexts.set(context, { code: token, session: user.token });
   console.log('exporter24 已用 X_EXPORT_TOKEN 登录。');
   return 'logged-in';
 }
@@ -123,17 +126,17 @@ export async function openExporter24(context: BrowserContext, options: { throwOn
   let page: Page | undefined;
   let loaded = false;
   try {
-    page = await context.newPage();
-    await page.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/index.html`, {
+    page = await pageAction(() => context.newPage());
+    await pageAction(() => page.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/index.html`, {
       waitUntil: 'domcontentloaded',
       timeout: 10000,
-    });
+    }), page);
     loaded = true;
     await ensureExporter24Auth(page);
     await page.locator('input').first().waitFor({ state: 'visible', timeout: 10000 });
     return page;
   } catch (error) {
-    await page?.close().catch(() => {});
+    if (page) await pageAction(() => page.close()).catch(() => {});
     if (loaded && options.throwOnLoadedError) throw error;
     // 文件存在并不代表 Chrome 已加载扩展；保留导航失败信息以便检查禁用或注册异常。
     console.warn(`exporter24 ${loaded ? '页面不可用' : '扩展页无法打开（可能未加载或被 Chrome 禁用）'}：${error instanceof Error ? error.message : error}`);
@@ -147,11 +150,11 @@ async function readCountsOnce(
   guard: () => void | Promise<void>,
 ): Promise<ProfileCounts> {
   await guard();
-  await page.bringToFront();
+  await pageAction(() => page.bringToFront(), page);
   const input = page.locator('input').first();
-  await input.fill('');
-  await input.fill(username);
-  await input.press('Enter');
+  await pageAction(() => input.fill(''), page);
+  await pageAction(() => input.fill(username), page);
+  await pageAction(() => input.press('Enter'), page);
   // 等结果卡片切换到当前用户名，避免读到上一个用户的旧计数。
   await page.getByText(new RegExp(`@${username}\\b`, 'i')).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
   const followers = page.getByRole('button', { name: /^Followers:/ }).first();
@@ -200,11 +203,11 @@ async function exportFollowersOnce(
   guard: () => void | Promise<void>,
 ): Promise<{ destination: string }> {
   await guard();
-  await page.bringToFront();
+  await pageAction(() => page.bringToFront(), page);
   const input = page.locator('input').first();
-  await input.fill('');
-  await input.fill(username);
-  await input.press('Enter');
+  await pageAction(() => input.fill(''), page);
+  await pageAction(() => input.fill(username), page);
+  await pageAction(() => input.press('Enter'), page);
   await page.getByText(new RegExp(`@${username}\\b`, 'i')).first().waitFor({ state: 'visible', timeout: 15000 }).catch(() => {});
   const button = page.getByRole('button', { name: /^Followers:/ }).first();
   await button.waitFor({ state: 'visible', timeout: 15000 });
@@ -218,7 +221,7 @@ async function exportFollowersOnce(
     context.once('page', (newPage) => newPage.once('download', onDownload));
   });
   void downloadPromise.catch(() => {});
-  await button.click();
+  await pageAction(() => button.click(), page);
   // 任务页有时间统计；等 Total 出现，0 粉丝时直接报错，避免空等。
   let total: number | null = null;
   const deadline = Date.now() + timeout;
@@ -235,7 +238,10 @@ async function exportFollowersOnce(
   await exportAll.waitFor({ state: 'visible', timeout: 15000 });
   for (let attempt = 0; attempt < 60 && !await exportAll.isEnabled().catch(() => false); attempt++) await page.waitForTimeout(500);
   if (!await exportAll.isEnabled().catch(() => false)) throw new Error('exporter24 的 Export All 不可用');
-  if (!settled) await exportAll.click();
+  if (!settled) {
+    await actionDelay(page);
+    if (!settled) await exportAll.click();
+  }
   const download = await downloadPromise;
   const destination = join(outputDir, `followers-${username}-${Date.now()}.csv`);
   await mkdir(outputDir, { recursive: true });

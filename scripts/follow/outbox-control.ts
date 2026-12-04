@@ -1,6 +1,6 @@
 import { FollowOutbox } from '../../src/follow-outbox.ts';
 const [command, account, target] = process.argv.slice(2);
-if (!/^\d{1,19}$/.test(account || '') || !['status', 'retry'].includes(command) || (command === 'retry' && !/^\d{1,19}$/.test(target || ''))) throw new Error('用法：node scripts/follow/outbox-control.ts status <账号ID> 或 retry <账号ID> <目标ID>');
+if (!/^\d{1,19}$/.test(account || '') || !['status', 'retry'].includes(command) || (command === 'retry' && !/^(?:\d{1,19}|@[a-z0-9_]{1,15})$/.test(target || ''))) throw new Error('用法：node scripts/follow/outbox-control.ts status <账号ID> 或 retry <账号ID> <目标ID或@用户名>');
 const box = new FollowOutbox('.data/following.sqlite');
 try {
   if (command === 'status') {

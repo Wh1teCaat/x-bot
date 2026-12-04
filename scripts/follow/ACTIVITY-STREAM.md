@@ -24,7 +24,7 @@ node scripts/follow/follow-stream.ts stream 账号数字ID
 
 用另一个账号关注该账号，观察终端输出；按 Ctrl+C 停止。需要能从本机访问 X API：系统 VPN 可直接使用，环境变量代理是否生效取决于 Node 版本和配置，不能假定 Node 默认读取代理变量。订阅不随进程结束自动删除，按需在 X 管理订阅。脚本断线后重连、仅在内存中去重，不补漏、不保存事件，也不判断是否互关。收到事件只能证明事件流接收成功。关于流的具体计费，请在 X 开发者控制台核对。
 
-正常 `npm run loop -- <账号ID>` 在配置应用令牌后启动 `run` 子进程：复用或创建关注、DM 和 XChat 订阅，并使用一条 Activity 流。收到单向关注时加入关注 Outbox，按已有批次和限额执行回关；只有关注状态确认 `following` 后才发送欢迎，待批准或结果不明确时不发。每个账号和对方最多预留一次欢迎。没有 PIN 的账号用同一句话发送欢迎及 WhatsApp 引导；有 PIN 的账号先发欢迎，对方回复时取消定时器并在回复中引导 WhatsApp，未回复则 5 分钟后发送一次引导。引导后不再为普通回复创建定时器，对方询问细节时引导添加客服了解。欢迎与入站回复共用队列，避免同一轮重复发送。多账号暂不能并行监听同一应用流，后启动的监听器会退出；停止 loop 不删除 X 端订阅。
+`npm run loop -- <账号ID>` 在 `X_API_ENABLED=false`（默认）时启动网页监听，使用通知页的 `NotificationsTimeline` 和聊天页的 WebSocket。账号设置里保存的 XChat PIN 用于解锁网页，正文按 WebSocket 消息 ID 从会话读取。收到单向关注时仍加入关注 Outbox，只有关注状态确认 `following` 后才发送欢迎。回关欢迎与入站回复共用队列。启用 `X_API_ENABLED=true` 后，监听器自动用 `X_ACTIVITY_APP_BEARER_TOKEN` 查询订阅并连接应用事件流，创建关注或私信订阅以及发送私信使用账号 OAuth 令牌；两种模式共用账号独立的私信 Outbox 和 Chat 页面锁。Chat 页读取、解锁和发送互斥；关注、镜像使用各自页面协调，仅在实际提交前与私信共用账号节流，默认放行间隔 1000–3000 毫秒。`--app` 显式选择应用令牌，其他 Activity API 命令可用于对照测试。
 
 ## 独立命令：回关监听 + 私信回复
 
@@ -32,7 +32,7 @@ node scripts/follow/follow-stream.ts stream 账号数字ID
 
 ### 入站 DM 和 XChat 流测试
 
-先停止占用 Activity 流锁的 loop / follow-reply，配置 `X_ACTIVITY_APP_BEARER_TOKEN`，启动本地授权服务 `npm start`，并为账号授权 `dm.read`。在项目目录执行 `npm run dm:stream-test -- <账号数字ID>`。命令用应用令牌查询 `dm.received` 和 `chat.received` 订阅并连接同一条流；缺少订阅时使用账号 OAuth 用户令牌创建。收到事件时仅输出事件类型及元数据，不解密、不发回复。Ctrl+C 停止，已创建的 X 端订阅保留。重复消息只在本次进程内去重，断线期间不补漏。
+先停止占用 Activity 流锁的旧接口监听，配置 `X_ACTIVITY_APP_BEARER_TOKEN`，启动本地授权服务 `npm start`，并为账号授权 `dm.read`。在项目目录执行 `npm run dm:stream-test -- <账号数字ID>`。命令用应用令牌查询 `dm.received` 和 `chat.received` 订阅并连接同一条流；缺少订阅时使用账号 OAuth 用户令牌创建。收到事件时仅输出事件类型及元数据，不解密、不发回复。Ctrl+C 停止，已创建的 X 端订阅保留。重复消息只在本次进程内去重，断线期间不补漏。
 
 要测试读取 XChat 正文，使用 `npm run dm:stream-test -- <账号数字ID> --decrypt`，在机器本地交互终端输入该账号已有的 XChat PIN（不回显、不保存）。程序从账号的现有安全备份恢复密钥，获取参与者签名公钥并验证消息，成功后会在终端显示正文；不要录屏或公开日志。首次读取会查询会话历史以获取密钥变更，不发送消息、不生成新密钥。实际账号的备份、历史和签名密钥能否访问仍需实测；首次 PIN 失败请勿反复尝试，以免耗尽备份允许的尝试次数。
 
@@ -44,7 +44,7 @@ node scripts/follow/follow-stream.ts stream 账号数字ID
 # 终端 1：本地授权服务（私信发送与用户令牌刷新依赖它）
 npm start
 
-# 终端 2：独立监听（--app 用应用流；不加 --app 则经本机服务用用户令牌）
+# 终端 2：独立使用旧 Activity API 监听（默认命令使用网页）
 npm run follow-reply -- <账号数字ID> --app
 ```
 

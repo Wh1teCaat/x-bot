@@ -18,7 +18,9 @@
 
 X Cookie 单独保存在 `.data/cookies/`。窗口在不同账号之间切换时，先备份上个账号的 exporter 历史并清理 X 登录资料，再恢复目标账号的历史和 Cookie；没有历史则从头抓取。正常关闭窗口时也会保存历史快照。首次使用未授权的窗口时会显示 CommentCrate 授权页，点击“授权访问 X”并允许后程序自动继续。检测到旧版 exporter 历史时，程序先提取独立快照；读取失败时保留原历史和断点。
 
-比特浏览器的 6 个窗口由 `npm run bitbrowser:pool -- prepare` 管理；使用 `npm run bitbrowser:pool -- open 1`（序号 1–6）打开时加载 CommentCrate 和 exporter24，`npm run bitbrowser:pool -- close 1` 关闭。直接从比特客户端打开不会自动携带这些启动参数。窗口关闭 Cookie 与扩展数据同步，并按运行时租约独占分配。
+账号启动时会优先复用已验证的窗口。如果工作池为空，或找不到可租用窗口且仍有空位，程序会通过本地 API 在当前比特工作区按需创建一个窗口，验证两款插件后再绑定或租用。工作池最多 6 个窗口，手动运行 `npm run bitbrowser:pool -- prepare` 可预先补齐。
+
+使用 `npm run bitbrowser:pool -- open 1`（序号 1–6）打开时会加载 CommentCrate 和 exporter24，`npm run bitbrowser:pool -- close 1` 关闭。窗口关闭 Cookie 与扩展数据同步，并按运行时租约独占分配。
 
 账号的首选窗口保存在 `.data/bitbrowser-bindings.json`；它只是优先选择，忙时可借用其他窗口。窗口必须保持 Cookie、IndexedDB 和扩展数据同步关闭。比特浏览器客户端和本地 API 必须保持运行；账号历史快照保存在 `.data/account-data/<账号ID>/`。
 
@@ -66,9 +68,16 @@ npm run loop -- <账号数字ID> --check-only
 http://127.0.0.1:3000/
 ```
 
-授权、账号列表、cookie 导入和自动执行都在同一个页面；`/cookies` 也会返回该页面。
+授权和 Cookie 导入位于 `/cookies`。在“已授权账号”输入 X 用户名即可查看该账号的窗口状态、Cookie 和 PIN 保存状态，并保存、更新或移除 XChat PIN。
 
-页面会列出已授权账号，并支持一次导入多个账号的 cookie。单个账号可以直接粘贴 Chrome 扩展导出的 cookie 数组，账号 ID 会从 `twid`（`u%3D<id>`）自动识别：
+本机接口均需 `X-Local-Request: 1`。用户名不区分大小写，路径中省略 `@`。
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /api/accounts/by-username/<username>/browser-status` | 查看单个账号的浏览器状态、失效标记、Cookie 和 PIN 保存状态 |
+| `POST /api/accounts/by-username/<username>/xchat-pin` | 用 `{"pin":"0042"}` 加密保存四位 PIN，用 `{"pin":null}` 移除 |
+
+页面支持一次导入多个账号的 Cookie。单个账号可以直接粘贴 Chrome 扩展导出的 Cookie 数组，账号 ID 会从 `twid`（`u%3D<id>`）自动识别。
 
 ```json
 [
@@ -95,7 +104,7 @@ http://127.0.0.1:3000/
 
 导入后会写入 `.data/cookies/<账号ID>.json`（权限 0600），并把该账号的 `chromeReady` 清掉，下次运行会重新校验 cookie 和 CommentCrate。cookie 导入只负责登录，**不会安装 CommentCrate**。
 
-页面上的“自动选择并执行”会依次检查有 cookie 的已授权账号，使用第一个仍能登录的账号执行一轮采集。自动检查使用 `--check-only`，不会发送关注请求；单轮采集写入 Outbox，由主 loop 的 worker 消费。后台自动任务的日志在 `.data/auto-run.log`。所有账号都检查失败时会退出。
+自动选择执行会依次检查有 Cookie 的有效授权账号，使用第一个仍能登录的账号执行一轮采集。自动检查使用 `--check-only`，不会发送关注请求；单轮采集写入 Outbox，由主 loop 的 worker 消费。后台自动任务的日志在 `.data/auto-run.log`。所有账号都检查失败时会退出。
 
 `X_AUTO_START_LOOP=true` 可以启用旧版后台账号实例。切换到前台命令前，先用 `npm run account -- stop <账号数字ID>` 停止该账号的旧实例，避免资料目录被占用。
 
@@ -117,7 +126,7 @@ npm run loop -- <账号ID> --loop-only [--target <博主用户名>] [--language 
 npm run loop -- <账号ID> --loop-only --resume <任务ID>
 ```
 
-浏览器按账号隔离并最多运行五个；帖子与用户去重和 X 熔断仍是全局状态，多账号运行时会共享这些状态。
+并行账号各自使用独立的浏览器窗口，最多同时运行五个。X 页面熔断和恢复探测按账号数字 ID 隔离，帖子与用户去重仍使用共享记录。
 
 单轮 loop 使用账号的 clone 目标作为博主（`--blogger` 仅作为未 clone 账号的手动兜底）。流程：
 
@@ -129,17 +138,25 @@ npm run loop -- <账号ID> --loop-only --resume <任务ID>
 
 固定规则：关注数和粉丝数都大于 50，且较大值不超过较小值的 3 倍。阅读会串行并带随机延迟。`--language ar` 只影响帖子回复用户；`--evaluate` 只评估回复用户，粉丝列表不做模型评估。关注时优先使用 CSV 的用户数字 ID，缺失时才批量解析用户名。**该命令会实际发送关注请求。** 粉丝导出依赖 exporter24 的登录/额度；大粉丝量账号可能超时。
 
-X 页面与 X API 使用熔断：采集、登录检查和资料复制共享 X 页面熔断；页面收到 429 或连续三次服务端错误时停止后续动作，采集调度器进入既有冷却探测。独立资料复制遇到熔断会退出；确认恢复且没有运行中或冷却中的采集任务后，可用 `npm run x:page-circuit-reset` 人工解除。X API 按令牌与接口隔离，429 立即熔断，连续三次网络或服务端故障后熔断，冷却至少 15 分钟（遵循更长的 `Retry-After` 或重置时间），到期只放行一个真实请求作半开探测。写操作若结果不明确，仍保留人工核查，不自动重复。API 冷却状态持久化在 `.data/x-api-circuits.sqlite`；令牌仅以哈希用于隔离。
+同一个账号的采集、登录检查、资料复制和浏览器关注使用该账号的 X 页面熔断。仅统计当前任务页面的主文档及该阶段使用的 X 接口。回复、资料和粉丝采集还会统计对应扩展发出的相关请求。这些请求返回 429 或连续三次服务端错误时暂停账号的网页操作。冷却到期且该账号没有采集调度器负责恢复时，比特浏览器可以执行一次只读首页检查。只有确认首页正常、账号匹配且没有新的熔断时，才恢复页面操作。独立资料复制遇到熔断会退出。已有的账号级状态继续生效，旧的全局记录保留供排查。确认恢复且该账号没有运行中或冷却中的采集任务后，可用 `npm run x:page-circuit-reset -- <账号数字ID>` 人工解除。
+
+X API 按令牌与接口隔离，429 立即熔断，连续三次网络或服务端故障后熔断，冷却至少 15 分钟（遵循更长的 `Retry-After` 或重置时间），到期只放行一个真实请求作半开探测。写操作结果不明确时保留人工核查。API 冷却状态持久化在 `.data/x-api-circuits.sqlite`，令牌仅以哈希用于隔离。
 
 exporter24 粉丝批次及资料补数的暂时故障独立使用持久化退避：依次等待 5、10、15 分钟并添加最多 10% 抖动，第四次失败暂停；账号登录、额度和无法确认扩展任务已停止等情况直接暂停检查。粉丝导出重试前会确认扩展任务已停止，不推进未完成批次的偏移。检查并停止扩展任务、解决原因后，可用 `npm run exporter:retry-reset -- <账号数字ID>` 清除该账号的退避状态，再重新启动任务。退避时间和次数保存在 `.data/loop.sqlite`，与 X 熔断状态分开。
 
 CommentCrate 免费版每个帖子只扫描一级评论（不展开楼中楼和“疑似垃圾”回复），最多导出 200 条；X 帖子上显示的回复数包含这些未导出的回复，因此本地 CSV 往往明显少于页面数字。需要楼中楼和更完整的回复列表时，需要使用 CommentCrate Pro 或另做页面补抓。程序会在日志里同时打印导出条数和帖子显示的回复数。
 
-exporter24 免费账号累计导出 100 条后会弹出“Leave us a 5-star review”提示。配置 `.env` 的 `X_EXPORT_TOKEN` 后，程序在每个扩展页面首次使用前调用 exporter24 的登录接口换取会话并写入扩展存储（等价于扩展的 “sign with token”）；出现 5 星评价、登录页或额度弹窗时再次登录。登录需要重新加载页面时，粉丝任务从已保存的历史断点继续。建议把 `X_EXPORT_TOKEN` 配成有 unlimited 权益的账号。未配置令牌时不会尝试登录，计数读取回退到主页读取，粉丝分批抓取保留断点并报出需要登录的错误。
+exporter24 免费账号累计导出 100 条后会弹出“Leave us a 5-star review”提示。配置 `.env` 的 `X_EXPORT_TOKEN` 后，程序首次使用时调用 exporter24 的登录接口换取会话并写入扩展存储，同一浏览器上下文内复用已确认的会话（等价于扩展的 “sign with token”）；出现 5 星评价、登录页或额度弹窗时再次登录。登录需要重新加载页面时，粉丝任务从已保存的历史断点继续。建议把 `X_EXPORT_TOKEN` 配成有 unlimited 权益的账号。未配置令牌时不会尝试登录，浏览器模式的计数读取可回退到主页读取，粉丝分批抓取保留断点并报出需要登录的错误。
 
 ### 关注 Outbox
 
-筛选结果按账号和目标 ID 去重写入 `.data/following.sqlite` 中的 Outbox。正常主 `npm run loop` 启动后台 worker，默认自动执行：每批最多 20 人，批次间隔至少 15 分钟，每账号最近 24 小时最多 400 次本程序关注尝试。请求限流或达到本程序配额会保留待处理项；结果不明确或处理中断则转为待核实，不自动重发。网页或其他应用的关注不会计入本程序配额。旧的 `--yes` 保留兼容，默认已经无需确认。
+筛选结果按账号和目标 ID 去重写入 `.data/following.sqlite` 中的 Outbox。正常主 `npm run loop` 启动后台 worker，默认自动执行：每批最多 10 人，批次间隔至少 15 分钟，每账号最近 24 小时最多 400 次本程序关注尝试。请求限流或达到本程序配额会保留待处理项；结果不明确或处理中断则转为待核实，不自动重发。网页或其他应用的关注不会计入本程序配额。旧的 `--yes` 保留兼容，默认已经无需确认。
+
+关注默认由 Outbox 使用账号绑定的比特浏览器执行。启用 `X_API_ENABLED` 后改为 X API，API 失败时保留队列或待核实状态，不自动切换浏览器重发。CommentCrate 和 exporter24 继续负责导出。回复候选按原帖链接、回复 ID 和用户名定位，点击该回复「更多」菜单里的关注项。粉丝候选通过 X 搜索的 People 页面进入精确匹配的用户主页，核对数字 ID 后点击关注。筛选阶段暂时查不到数字 ID 的候选会先按用户名入队，完成身份核对后再写回数字 ID。浏览器窗口被采集占用或 X 搜索暂时不可用时，等待后续批次。
+
+API 返回限流或账号封禁时暂停相应操作。浏览器显示限流、登录或验证提示时暂停；点击结果不明确的条目进入待核实状态。私信欢迎与回复遵循同一个开关，两种模式共用账号独立的 Outbox；Chat 读取、解锁和私信发送共用账号的 Chat 页面锁，关注和镜像不占用该锁。
+
+账号节流由 `X_ACCOUNT_ACTION_GAP_MIN_MS` 和 `X_ACCOUNT_ACTION_GAP_MAX_MS` 控制，默认 1000–3000 毫秒，控制同账号相邻关注、私信、发帖的提交放行间隔。节流状态跨进程持久化在 `.data/account-action-throttle.sqlite`；等待时释放数据库事务，已开始的关注或发布可与另一页面的后续操作重叠。同账号 Chat 页始终串行，纯读取不消耗提交间隔。原有关注批次、24 小时关注上限和镜像发帖间隔继续生效。修改设置后重启该账号所有任务，避免新旧锁逻辑混用。
 
 需要每批手动确认时，主 loop 添加 `--confirm-follow`；非交互终端无法确认时 worker 退出，候选人保留在 Outbox。单独的 `--loop-only`、`--mirror-once`、页面单轮任务结束后不会持续运行 worker，队列会保留，启动主 loop 后继续处理。主 loop 或 worker 停止时不会清空队列。
 
@@ -152,7 +169,7 @@ node scripts/follow/outbox-control.ts retry <账号ID> <目标ID>
 重启 `npm start` 以加载服务端配额改动。仅本程序已记录的请求计入配额；限制无法保证符合 X 自动关注规则。
 
 
-补充到的关注/粉丝数会写回原 CSV 同目录的 `*-enriched.csv`，新增 `followersCount`、`followingCount` 两列；筛选和关注使用同一份内存数据。
+API 模式先用 X API 每批最多查询 100 个用户名的公开计数，剩余候选使用 exporter24 补数。计数仍不全时保留筛选断点。补充到的关注/粉丝数会写回原 CSV 同目录的 `*-enriched.csv`，新增 `followersCount`、`followingCount` 两列；筛选和关注使用同一份内存数据。
 
 模型配置为 `LLM_API_KEY`、`LLM_BASE_URL`、`LLM_MODEL`，仅在使用 `--evaluate` 时需要。结果和任务状态保存在 `.data/loop-runs`、`.data/loop.sqlite`，API 关注记录在 `.data/following.sqlite`。任务可从断点恢复：
 
@@ -163,7 +180,7 @@ npm run loop:health
 
 旧的浏览器关注任务不会自动迁移为 API 任务，需要先核对其已关注和结果不明的用户。
 
-## 自动选择 clone 目标
+## 自动选择目标博主
 
 `--target` 优先：
 
@@ -171,36 +188,40 @@ npm run loop:health
 npm run loop -- <账号ID> --target <博主用户名>
 ```
 
-未指定 `--target` 且账号尚未 clone 时，使用 X API 的 `users/search` 搜索时尚相关博主，再逐一检查：
+未指定 `--target` 且账号尚未 clone、尚未占用目标时，每个账号独立随机选一个预设关键词，默认用浏览器 People 搜索时尚相关博主，再逐一检查；启用 API 时使用 `users/search`。关键词包括阿拉伯语时尚用词和海湾地区时装周。
 
 - 粉丝数 > `CLONE_TARGET_MIN_FOLLOWERS`（默认 1000）
-- 最近 3 条非转推/非回复帖子中，至少 `CLONE_TARGET_REQUIRED_POSTS` 条（默认 2）回复数 >= `CLONE_TARGET_MIN_REPLIES`（默认 50）
+- 最近最多 3 条非转推、非回复帖子中，至少 `CLONE_TARGET_REQUIRED_POSTS` 条（默认 1）回复数达到 `CLONE_TARGET_MIN_REPLIES`（默认 50）
 
-第一个满足条件且未被其他子账号占用的博主会在复制前持久化分配。自动搜索和手动 `--target` 遇到重复时，都会继续搜索下一个可用博主。中断后重新启动同一个子账号会沿用已分配的目标。可用参数：
+每页跳过已 clone 或已被其他账号占用的博主。默认使用浏览器 People 搜索并滚动读取候选，打开主页核对数字 ID、粉丝数和帖子回复数；API 模式使用 `next_token` 继续翻页。选中目标后，程序先用数据库事务占用该博主，供帖子回复采集和粉丝筛选复用。中途失败时，同一子账号重试会继续使用已占用的目标。可用参数：
 
 ```sh
 CLONE_TARGET_MIN_REPLIES=50
 CLONE_TARGET_MIN_FOLLOWERS=1000
-CLONE_TARGET_REQUIRED_POSTS=2
-CLONE_TARGET_MAX_CANDIDATES=40
-FASHION_SEARCH_QUERIES=fashion,fashion blogger,fashion influencer,ootd,street style
+CLONE_TARGET_REQUIRED_POSTS=1
+CLONE_TARGET_MAX_CANDIDATES=0
+FASHION_SEARCH_QUERIES='chanel,met gala,fashion week,vogue korea,arab fashion,dubai fashion week,موضة,أزياء عربية,أزياء خليجية,أسبوع الموضة في الرياض'
 ```
+
+候选检查上限为 `0` 时，搜索会继续滚动或按 API 返回的 token 翻页。配置为正数时，达到该数量会停止并在日志里说明原因。
 
 账号已经 clone 时不会重新搜索，直接使用 `copied_from_username`；传入不同 `--target` 会报错。
 
-## 长时 loop（clone → mirror 子进程 + 延迟回调）
+运行设置中的 `X_API_ENABLED` 默认 `false`。在控制台「设置」勾选「启用 X API」，或在 `config.toml` 的 `[runtime]` 中设为 `true` 后，重启服务和账号任务生效。该开关控制关注、用户查询、事件监听、私信及镜像；关闭时使用 Playwright 和网页 Network/WS，开启时用 X API 替换对应操作。比特浏览器管理 API、LLM 和导出插件的服务连接独立保留。clone 始终保留原用户名。
+
+## 长时 loop（可选资料复制、镜像和采集）
 
 ```sh
-npm run loop -- <账号ID> [--target <博主用户名>] [--cookie <文件>] [--language ar] [--evaluate] [--loop-only] [--confirm-follow] [--mirror-once|--no-mirror] [--check-only]
+npm run loop -- <账号ID> [--target <博主用户名>] [--clone] [--cookie <文件>] [--language ar] [--evaluate] [--loop-only] [--confirm-follow] [--mirror-once|--no-mirror] [--check-only]
 ```
 
 行为：
 
-1. 账号未 clone：用 `--target` 执行 clone，完成后写入账号表并持久化目标。
+1. 账号首次选定目标后，默认直接使用该博主进行采集。显式传入 `--clone` 时，才会先复制该博主的资料。
 2. 账号已 clone：跳过 clone，直接使用账号表里的 `copied_from_username`；
    若传入不同的 `--target` 会报错，不会重新 clone 或更换目标。
 3. **先启动 mirror 子进程**，持续监听目标新帖并立即镜像发布；子进程异常退出 5 秒后自动重启。
-4. 父进程执行初始 loop：最多 10 条有回复的最近帖子 + 博主粉丝列表，每批筛选后关注。
+4. 初始 loop 筛选该博主近期帖子的回复者。随后由粉丝定时任务分批筛选同一博主的粉丝。
 5. 初始 loop 结束后，父进程保持长时运行，每隔 `MIRROR_REPLY_SCHEDULER_MS` 检查延迟回复任务：
    - 到期任务执行 `loop --loop-only --post <原帖>`，只处理该帖回复，不处理粉丝
    - 任务串行执行，避免和当前 loop 争用账号
@@ -219,7 +240,7 @@ npm run loop -- <账号ID> [--target <博主用户名>] [--cookie <文件>] [--l
 
 ## 镜像发帖（准实时 hook）
 
-把某个目标用户的**新发帖**复制文本与图片、用另一个授权账号发新帖（视频/GIF 跳过）。目标新帖通过 X API 获取（REST 时间线或 filtered stream），发帖和图片上传也全部走 X API；脚本只复制 API 返回的文本与图片，不使用浏览器页面抓取。X 不提供面向任意第三方的“发帖即回调”webhook，这里启动时先回填目标最新 3 条，随后优先用 **filtered stream**（一条长连接、X 实时推送，需 API 套餐支持 filtered stream，并使用 App-Only Bearer Token：`X_STREAM_BEARER_TOKEN`，未配置时复用 `X_ACTIVITY_APP_BEARER_TOKEN`）；连不上或套餐不支持时自动回退到 REST 轮询（间隔默认 60 秒，可用 `MIRROR_INTERVAL_MS` 调整，`--poll` 强制轮询，`--once` 只跑一次；`--backfill-only` 只复制最新 3 条然后退出，适合测试）。每条实际镜像帖之间随机等待 5–10 秒，可用 `MIRROR_POST_GAP_MIN_MS`、`MIRROR_POST_GAP_MAX_MS` 调整；轮询间隔和每次 API 请求也有随机抖动，可用 `MIRROR_POLL_JITTER_MS`、`MIRROR_REQUEST_JITTER_MS` 调整。状态持久化在 `.data/mirror.sqlite`，重启后从水位线继续，不会重复发同一帖。
+把某个目标用户的**新发帖**复制文本与图片、用另一个授权账号发新帖（视频/GIF 跳过）。默认通过 Playwright 读取目标主页并操作发布编辑器；启用 `X_API_ENABLED` 后，目标新帖获取、发帖和图片上传改用 X API。以下 filtered stream 与 REST 行为仅适用于 API 模式。X 不提供面向任意第三方的“发帖即回调”webhook，这里启动时先回填目标最新 3 条，随后优先用 **filtered stream**（一条长连接、X 实时推送，需 API 套餐支持 filtered stream，并使用 App-Only Bearer Token：`X_STREAM_BEARER_TOKEN`，未配置时复用 `X_ACTIVITY_APP_BEARER_TOKEN`）；连不上或套餐不支持时自动回退到 REST 轮询（间隔默认 60 秒，可用 `MIRROR_INTERVAL_MS` 调整，`--poll` 强制轮询，`--once` 只跑一次；`--backfill-only` 只复制最新 3 条然后退出，适合测试）。每条实际镜像帖之间随机等待 5–10 秒，可用 `MIRROR_POST_GAP_MIN_MS`、`MIRROR_POST_GAP_MAX_MS` 调整；轮询间隔和每次 API 请求也有随机抖动，可用 `MIRROR_POLL_JITTER_MS`、`MIRROR_REQUEST_JITTER_MS` 调整。状态持久化在 `.data/mirror.sqlite`，重启后从水位线继续，不会重复发同一帖。
 
 ### 新帖延迟回复爬取
 
@@ -258,7 +279,7 @@ npm run mirror -- list
 npm run mirror -- remove <目标用户名>
 ```
 
-发帖账号需先完成 X 授权并授予 `tweet.write` 与 `media.write`。程序按目标用户名解析数字 ID，**启动时先回填目标最新 3 条帖子**，随后优先用 filtered stream 实时监听新帖（需 `X_STREAM_BEARER_TOKEN` 或 `X_ACTIVITY_APP_BEARER_TOKEN` 这类 App-Only token；用户 token 会被 X 以 403 拒绝），失败回退 REST 轮询（`since_id` 只取新帖、排除转发）。每条帖子复制文本（截断到 280 字符）与图片（最多 4 张，jpg/png/webp，≤5 MB），**视频和 GIF 跳过**；失败的帖子最多重试 3 次后跳过，收到 429 冷却 15 分钟。**复制原文内容有被 X 判为垃圾/冒充的风险**，请自行评估并控制频率。
+默认使用独立的比特任务窗口读取目标主页、定时检查新帖并通过发布编辑器复制文本与图片，发送结果不明确时保留人工核对。启用 `X_API_ENABLED` 后使用以下 API 路径，发帖账号需授予 `tweet.write` 与 `media.write`。程序按目标用户名解析数字 ID，**启动时先回填目标最新 3 条帖子**，随后优先用 filtered stream 实时监听新帖（需 `X_STREAM_BEARER_TOKEN` 或 `X_ACTIVITY_APP_BEARER_TOKEN` 这类 App-Only token；用户 token 会被 X 以 403 拒绝），失败回退 REST 轮询（`since_id` 只取新帖、排除转发）。每条帖子复制文本（截断到 280 字符）与图片（最多 4 张，jpg/png/webp，≤5 MB），**视频和 GIF 跳过**；失败的帖子最多重试 3 次后跳过，收到 429 冷却 15 分钟。**复制原文内容有被 X 判为垃圾/冒充的风险**，请自行评估并控制频率。
 
 ## 失败与冷却
 
@@ -271,7 +292,7 @@ npm run loop:health -- resolve-api-follow <授权账号数字ID> <目标账号�
 # 其他结果：pending、not_following
 ```
 
-旧浏览器关注记录仍可用 `resolve-follow <当前用户名> <目标用户名> following|pending|not_following` 核实。若确需人工重置熔断，可执行 `npm run loop:health -- reset x` 或 `-- reset llm`；重置本身不会启动任务。
+旧浏览器关注记录仍可用 `resolve-follow <当前用户名> <目标用户名> following|pending|not_following` 核实。若确需人工重置熔断，可执行 `npm run loop:health -- reset x <账号数字ID>` 或 `-- reset llm`；重置本身不会启动任务。
 
 ## 备用与测试
 
@@ -281,9 +302,10 @@ npm run loop:health -- resolve-api-follow <授权账号数字ID> <目标账号�
 
 - `scripts/account/`：账号实例、状态与登录检查。
 - `scripts/browser/`：浏览器连接、启动和 exporter24 计数读取。
-- `scripts/clone_user/`：独立的账号资料复制，使用 `npm run clone_user -- <目标用户名> <子账号资料名>`，可加 `--cookie <文件>`、`--dry-run`、`--update`。复制头像、显示名称、完整简介和横幅；`--update` 只刷新资料、不改用户名，已 clone 的账号也可用。clone 完成后，loop 默认使用该来源博主采集帖子回复。
+- `scripts/clone_user/`：独立的账号资料复制，使用 `npm run clone_user -- <目标用户名> <子账号资料名>`，可加 `--cookie <文件>`、`--dry-run`、`--update`。复制头像、显示名称、完整简介和横幅，保留账号原用户名；`--update` 可刷新已 clone 账号的资料。clone 完成后，loop 默认使用该来源博主采集帖子回复。
 - `scripts/mirror/`：目标发帖镜像（准实时 hook）。使用 `npm run mirror -- <目标用户名> <发帖账号数字ID>` 注册并持续轮询目标新帖，复制文本用发帖账号发新帖；`npm run mirror -- list` 查看，`npm run mirror -- remove <目标用户名>` 移除。
-- `scripts/follow/`：关注操作与回关监听。`npm run follow-reply -- <账号数字ID> [--mock] [--app]` 独立监听入站关注（回关）并在收到后落库、用 LLM 生成欢迎私信发送（首句 `hello`）；`--mock` 跑本地自测（不访问 X、不调真实 LLM、不写真实数据库），`--app` 使用 `X_ACTIVITY_APP_BEARER_TOKEN` 连接应用流，否则经本机授权服务用用户令牌。
+- `scripts/follow/`：关注操作、回关与私信监听。`npm run loop` 和独立命令 `npm run follow-reply -- <账号数字ID>` 默认以账号的 X Cookie 启动常驻比特监听窗口。`/notifications` 从 `NotificationsTimeline` 的网页响应获取入站关注，`/i/chat` 从 WebSocket 获取入站私信，按消息 ID 在网页读取正文。页面要求解锁时使用账号设置中的 XChat PIN，也可以在监听窗口手动输入 PIN。读取正文会打开相应会话，X 可能将它标记为已读。监听窗口与采集窗口分别运行，采集轮次结束后监听继续。启用 `X_API_ENABLED` 后改用 X Activity API 监听和 API 私信发送。`--mock` 用于本地自测，`--app` 可显式选择应用令牌的 X Activity API。默认网页模式的欢迎与回复通过账号独立的 DM Outbox 在聊天页发送，逐词及逐字符随机延迟；Chat 页面锁只协调会话切换、读取、解锁和发送。关注由主任务窗口租约与关注 worker 协调，镜像发布有独立页面锁；三者在实际提交前共用账号节流，等待窗口、读取消息和生成 LLM 回复不占用账号节流事务。主流程、聊天、通知页面按用途绑定，主流程选页只复用 main 页面，已绑定页面关闭后停止该操作。
+- 独立网页私信测试 `npm run dm:web-test -- <发送账号数字ID> <接收方数字ID> --send-test [接收方用户名]`。测试打开通知、聊天和主流程三个标签页，验证指定接收方回关后发送一条欢迎，再对该接收方的回信发送一条回复。传入用户名时从主页只读核对关注关系，否则使用本地已确认的关注记录。请使用同意接受测试的账号，等终端显示 WebSocket 已连接及主流程页已绑定后触发回关。测试成功、超时或按 Ctrl+C 时清理窗口。
 - `scripts/loop/`：单轮任务、队列和恢复。
 - `scripts/replies/`：回复导出和筛选。
 
@@ -312,9 +334,13 @@ API 密钥、OAuth 回调和 LLM 连接信息放在 `.env`；其余原环境运�
 
 ### 从控制台启动长 loop
 
-打开 `/console`，展开账号，点击“启动长 loop”。目标博主可留空，由现有流程选择或复用；确认后在后台执行与 `npm run loop -- <账号ID> --yes` 相同的持续流程。首次运行可能复制资料，后续包含镜像发帖、采集及关注队列处理。页面关闭后任务继续运行，进度和日志在账号详情中查看；完整输出保存在 `.data/console-loops/<账号ID>.log`。已检测到运行任务的账号不能重复启动。更新代码后需重启本地服务以加载新接口。
+打开 `/console`，展开账号，点击“启动长 loop”。目标博主可留空，由现有流程选择或复用；确认后在后台执行与 `npm run loop -- <账号ID> --yes` 相同的持续流程。单账号和批量启动时，「复制目标博主的资料到当前账号」默认关闭，每次启动可单独勾选。页面关闭后任务继续运行，进度和日志在账号详情中查看；完整输出保存在 `.data/console-loops/<账号ID>.log`。已检测到运行任务的账号不能重复启动。更新代码后需重启本地服务以加载新接口。
 
-“全部账号”旁的“启动所有账号”会启动所有已授权且未运行的账号，不受页面筛选影响；各账号分别选择或复用目标博主。批量接口为 `POST /api/console/start-all`，请求体 `{"confirm":true}`，需要与单账号接口相同的本机请求头。返回逐账号的启动、跳过或失败结果，单个账号失败不会中断其余账号。
+“全部账号”旁的“启动所有账号”会启动所有有效、已授权且未运行的账号，不受页面筛选影响；各账号分别选择或复用目标博主。批量接口为 `POST /api/console/start-all`，请求体 `{"confirm":true}`，需要与单账号接口相同的本机请求头。返回逐账号的启动、跳过或失败结果，单个账号失败不会中断其余账号。
+
+### 删除失效账号
+
+启用 `X_API_ENABLED` 时，浏览器任务启动前通过 X API 自查账号；关闭时读取本地状态并在页面核验登录身份。X API 明确报告当前授权账号被封禁时，服务会保存失效状态，后续启动跳过该账号。在控制台筛选“已失效”，展开账号并确认“删除失效账号”。本机接口为 `DELETE /api/console/<账号数字ID>`，需 `X-Local-Request: 1`。服务先停止该账号的长 loop，再通过比特浏览器 API 关闭并删除实际归属该账号的窗口，最后删除账号记录。API 确认窗口已不存在时可继续清理本地记录。其他清理失败会保留账号以供重试。空位在后续启动需要时自动补建。
 
 ### 停止账号任务
 

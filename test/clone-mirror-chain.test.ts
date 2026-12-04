@@ -1,38 +1,18 @@
 /** 验证 clone → mirror 的完整数据链路：克隆结果能直接驱动镜像监控并复制帖子。 */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { AccountStore } from "../src/account-store.ts";
 import { MirrorStore } from "../src/mirror-store.ts";
+import { X_API_CREDITS_EXIT } from "../src/x-api-circuit.ts";
 import { mirrorNewPosts, mirrorTweet, type MirrorTweet } from "../scripts/mirror/mirror-core.ts";
 import { createStreamParser } from "../scripts/mirror/mirror-stream.ts";
-
-test("a clone source stays exclusive across account stores, aliases and unfinished runs", () => {
-  const dir = mkdtempSync(join(tmpdir(), "x-clone-targets-"));
-  try {
-    const accounts = new AccountStore(dir);
-    const otherProcess = new AccountStore(dir);
-    const child = accounts.upsert({ uuid: '1', username: 'child_one' });
-    const other = accounts.upsert({ uuid: '2', username: 'child_two' });
-    accounts.upsert({ username: 'legacy_child', cloned: true, copiedFromUsername: 'LegacyParent' });
-    assert.equal(otherProcess.reserveCloneTarget(other.id, { id: '11', username: 'legacyparent' }), false);
-    assert.equal(accounts.reserveCloneTarget(child.id, { id: '12', username: 'Parent' }), true);
-    assert.equal(otherProcess.reserveCloneTarget(other.id, { id: '12', username: 'RenamedParent' }), false);
-    assert.equal(otherProcess.reserveCloneTarget(other.id, { id: null, username: 'pArEnT' }), false);
-    assert.deepEqual({ ...otherProcess.getCloneTarget(child.id) }, { id: '12', username: 'Parent' });
-    assert.equal(accounts.reserveCloneTarget(child.id, { id: null, username: 'Parent' }), true);
-    accounts.completeClone(child.id, { username: 'child_renamed', name: 'Parent' });
-    assert.equal(otherProcess.getByUuid('1')?.copiedFromUuid, '12');
-    assert.equal(otherProcess.getByUuid('1')?.username, 'child_renamed');
-    assert.equal(otherProcess.reserveCloneTarget(other.id, { id: '13', username: 'NextParent' }), true);
-    otherProcess.close();
-    accounts.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 test("clone result feeds the mirror watch, backfills and then mirrors streamed posts", async () => {
   const dir = mkdtempSync(join(tmpdir(), "x-chain-"));
@@ -57,8 +37,9 @@ test("clone result feeds the mirror watch, backfills and then mirrors streamed p
     // 2) 镜像依据 clone 的来源用户名解析目标并注册监控。
     const targetUsername = clone.copiedFromUsername!;
     const targetId = "1111111111111111111"; // 模拟 users/by 解析结果
-    mirrors.registerWatch({ targetUsername, targetId, posterId: "9999999999999999999" });
-    const watch = mirrors.getWatch("9999999999999999999", targetId)!;
+    const posterId = "9999999999999999999";
+    mirrors.registerWatch({ targetUsername, targetId, posterId });
+    const watch = mirrors.getWatch(posterId, targetId)!;
     assert.equal(watch.targetId, targetId);
 
     // 3) 回填最新 3 条（文本+图片；纯图帖也要复制），并去重。
@@ -83,10 +64,10 @@ test("clone result feeds the mirror watch, backfills and then mirrors streamed p
     assert.deepEqual(posted[0].mediaIds, ["m_b.jpg"]);
     assert.deepEqual(posted[1].mediaIds, ["m_a.jpg"]);
     assert.deepEqual(posted[2].mediaIds, []);
-    mirrors.setSinceId("9999999999999999999", targetId, backfill.newestId!);
+    mirrors.setSinceId(posterId, targetId, backfill.newestId!);
 
     // 重复同步不重发（水位线之后没有新帖）。
-    const again = await mirrorNewPosts({ store: mirrors, watch: mirrors.getWatch("9999999999999999999", targetId)!, client });
+    const again = await mirrorNewPosts({ store: mirrors, watch: mirrors.getWatch(posterId, targetId)!, client });
     assert.equal(again.posted, 0);
     assert.equal(again.skipped, 0);
 
@@ -99,7 +80,7 @@ test("clone result feeds the mirror watch, backfills and then mirrors streamed p
     assert.equal(streamed.length, 1);
 
     const outcome = await mirrorTweet({
-      store: mirrors, watch: mirrors.getWatch("9999999999999999999", targetId)!, tweet: streamed[0],
+      store: mirrors, watch: mirrors.getWatch(posterId, targetId)!, tweet: streamed[0],
       postTweet: async (text, mediaIds) => { posted.push({ text, mediaIds }); return { id: "p_live" }; },
       uploadImage: async () => ({ media_id: "m_new" }),
     });
@@ -110,6 +91,37 @@ test("clone result feeds the mirror watch, backfills and then mirrors streamed p
     accounts.close();
     mirrors.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("mirror stops after the tweet stream rejects a request for insufficient credits", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "x-chain-"));
+  mkdirSync(join(dir, ".data"));
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    const path = new URL(req.url!, "http://127.0.0.1").pathname;
+    requests.push(path);
+    res.setHeader("Content-Type", "application/json");
+    switch (path) {
+      case "/api/accounts": res.end(JSON.stringify({ accounts: [{ user: { id: "1" }, scope: "tweet.write media.write" }] })); break;
+      case "/api/accounts/1/users/by": res.end(JSON.stringify({ data: [{ id: "111", username: "target" }] })); break;
+      case "/api/accounts/1/users/111/tweets": res.end(JSON.stringify({ data: [] })); break;
+      default: res.statusCode = 402; res.end(JSON.stringify({ error: "credits depleted" }));
+    }
+  });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const { port } = server.address() as { port: number };
+    await assert.rejects(promisify(execFile)(process.execPath, [resolve("scripts/mirror/mirror-loop.ts"), "target", "1", "--no-reply-scheduler"], {
+      cwd: dir,
+      env: { ...process.env, PORT: String(port), MIRROR_REQUEST_JITTER_MS: "0", X_API_ENABLED: "true" },
+      timeout: 8000,
+    }), { code: X_API_CREDITS_EXIT, stderr: /X 推文流 API 额度不足/ });
+    assert.deepEqual(requests, ["/api/accounts", "/api/accounts/1/users/by", "/api/accounts/1/users/111/tweets", "/api/accounts/1/stream/tweets"]);
+  } finally {
+    await new Promise<void>(done => server.close(() => done()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

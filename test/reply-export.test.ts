@@ -1,8 +1,40 @@
 /** 验证帖子回复数解析与页面选择的行为与边界。 */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseReplyCount, bestPost, panelAction } from '../scripts/replies/reply-export.ts';
+import { existsSync } from 'node:fs';
+import { parseReplyCount, bestPost, panelAction, scanAndExport } from '../scripts/replies/reply-export.ts';
 import { chromium } from 'playwright';
+import { bindTaskPage, getTaskPage } from '../scripts/browser/task-pages.ts';
+import { getCollectorPage } from '../scripts/replies/reply-export.ts';
+
+test('main page stays bound while listener tabs are reordered, navigated and reselected', { skip: process.env.XBOT_BROWSER_TEST !== '1' }, async () => {
+  const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const browser = await chromium.launch({ headless: true, executablePath });
+  try {
+    const context = await browser.newContext();
+    await context.route('https://x.com/**', route => route.fulfill({ contentType: 'text/html', body: '<main>Fixture</main>' }));
+    const unrelated = await context.newPage();
+    await unrelated.goto('https://x.com/home');
+    const chat = await getTaskPage(context, 'chat');
+    await chat.goto('https://x.com/i/chat');
+    const notifications = await getTaskPage(context, 'notifications');
+    await notifications.goto('https://x.com/notifications');
+    const main = await getCollectorPage(context);
+    assert.ok(![chat, notifications, unrelated].includes(main));
+    await main.goto('https://x.com/author');
+    await notifications.bringToFront();
+    assert.equal(await getCollectorPage(context), main);
+    assert.equal(await getCollectorPage(context, main), main);
+    await assert.rejects(bindTaskPage(context, chat, 'main'), /其他用途/);
+    await (await getCollectorPage(context)).goto('https://x.com/search?q=fixture');
+    assert.equal(chat.url(), 'https://x.com/i/chat');
+    assert.equal(notifications.url(), 'https://x.com/notifications');
+    assert.equal(unrelated.url(), 'https://x.com/home');
+    await main.close();
+    await assert.rejects(getCollectorPage(context), /已关闭/);
+    assert.equal(chat.isClosed(), false);
+  } finally { await browser.close(); }
+});
 
 test('parses visible reply counts and rejects unrecognized text', () => {
   for (const [input, expected] of [['', 0], ['1,234', 1234], ['1.9K', 1900], ['2M', 2000000], ['3万', 30000], ['45 replies', 45], ['unavailable', null]]) {
@@ -15,27 +47,44 @@ test('chooses the first highest count and ignores unreadable counts', () => {
   assert.equal(bestPost([{ replies: null }]), null);
 });
 
-test('reuses a marked X tab, then an existing X tab, before opening a new tab', async () => {
-  const { getCollectorPage } = await import('../scripts/replies/reply-export.ts');
-  const tab = (url, marked = false) => ({ url: () => url, evaluate: async () => marked });
-  const marked = tab('https://x.com/search?q=first', true);
-  const other = tab('https://x.com/home');
-  let opened = 0;
-  const navigated = [];
-  const newTab = { goto: async url => { navigated.push(url); } };
-  const context = pages => ({ pages: () => pages, newPage: async () => { opened++; return newTab; } });
-  assert.equal(await getCollectorPage(context([marked, other])), marked);
-  assert.equal(await getCollectorPage(context([other])), other);
-  const blank = { url: () => 'about:blank', goto: async url => { navigated.push(url); } };
-  assert.equal(await getCollectorPage(context([blank])), blank);
-  assert.equal(opened, 0);
-  assert.equal(await getCollectorPage(context([tab('https://example.com/')])), newTab);
-  assert.equal(opened, 1);
-  assert.deepEqual(navigated, ['https://x.com/home', 'https://x.com/home']);
+test('retries one finished empty scan while a different post result cannot be retried', async () => {
+  const post = { url: 'https://x.com/author/status/123', replies: 20 };
+  for (const code of ['123', '456']) {
+    let navigations = 0;
+    let helpersClosed = 0;
+    const session = {
+      send: async method => ({
+        'DOM.getDocument': { root: { nodeId: 1 } },
+        'DOM.querySelector': { nodeId: 2 },
+        'DOM.describeNode': { node: { shadowRoots: [{ nodeId: 3 }] } },
+        'DOM.resolveNode': { object: { objectId: 'panel' } },
+        'Runtime.callFunctionOn': { result: { value: true } },
+      }[method]),
+      detach: async () => {},
+    };
+    const context = {
+      newPage: async () => ({
+        goto: async () => {}, waitForTimeout: async () => {}, close: async () => { helpersClosed++; },
+        evaluate: async (_, arg) => typeof arg === 'string' ? 1
+          : { state: 'done', target: { code }, count: 0, stoppedWhy: 'end_of_list' },
+      }),
+      newCDPSession: async () => session,
+    };
+    const page = {
+      context: () => context, waitForTimeout: async () => {}, bringToFront: async () => {},
+      goto: async () => { navigations++; },
+      locator: () => ({ first: () => ({ innerText: async () => '', getAttribute: async () => '20 replies' }) }),
+    };
+    await assert.rejects(scanAndExport(page, post), code === '123' ? /未捕获回复.*end_of_list/ : /已有其他帖子任务/);
+    const expected = code === '123' ? 2 : 1;
+    assert.equal(navigations, expected);
+    assert.equal(helpersClosed, expected);
+  }
 });
 
 test('handles CommentCrate onboarding and an already open panel', { skip: process.env.XBOT_BROWSER_TEST !== '1' }, async () => {
-  const browser = await chromium.launch({ headless: true, executablePath: chromium.executablePath() });
+  const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const browser = await chromium.launch({ headless: true, executablePath });
   const page = await browser.newPage();
   try {
     await page.setContent('<div id="commentcrate-panel-host"></div>');

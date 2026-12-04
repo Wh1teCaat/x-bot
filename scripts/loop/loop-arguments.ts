@@ -7,7 +7,7 @@ export type LoopArguments = {
   cdpPort?: number;
   runId?: string;
   followProbe: boolean;
-  /** 指定要采集回复的博主；缺省时使用该授权账号的 clone 来源。 */
+  /** 指定要采集回复的博主；缺省时复用该授权账号已选的目标。 */
   blogger?: string;
   /** 可选语言筛选；目前仅支持阿拉伯语 ar。 */
   language?: "ar";

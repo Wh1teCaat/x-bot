@@ -1,3 +1,4 @@
+import twitterText from 'twitter-text';
 import { DatabaseSync } from 'node:sqlite';
 import { processSnapshot, stopProcessTree } from './process-stop.ts';
 import { configSchema, readRuntimeConfig, saveRuntimeConfig } from './runtime-config.ts';
@@ -13,6 +14,7 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseCookieImportPayload, writeCookieFile } from "../scripts/browser/cookie-import.ts";
+import { createBitBrowserAccountWindow, parseBitWindowCredentials, parseLoginTestInput, testBitBrowserLogin } from "../scripts/browser/bitbrowser-login-test.ts";
 import { rankUsers } from "./user-ranking.ts";
 import { followFirstArabFollower } from "./arab-follow.ts";
 import { FollowStore, syncFollowing } from "./follow-store.ts";
@@ -21,6 +23,8 @@ import { startAllConsoleLoops } from "./console-start.ts";
 import { readConsole } from "./console-data.ts";
 import { AccountStore } from "./account-store.ts";
 import { XApiCircuit, rateLimitDelay } from './x-api-circuit.ts';
+import { isUserSearchQuery } from './user-search-query.ts';
+import { bitBrowserStatus, BitWindowInUseError, deleteBitAccountWindows } from '../scripts/browser/bitbrowser-binding.ts';
 
 const port = Number(process.env.PORT || 3000);
 if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -112,6 +116,7 @@ function saveAccount(account: Account) {
 class HttpError extends Error {
   status: number;
   headers: Record<string, string>;
+  code?: string;
 
   /** 携带响应状态和可安全转发的限流头。 */
   constructor(
@@ -122,6 +127,28 @@ class HttpError extends Error {
     super(message);
     this.status = status;
     this.headers = headers;
+  }
+}
+
+class AccountSuspendedError extends HttpError {
+  constructor() { super(409, 'X 账号已被封禁，状态为失效。'); this.code = 'account_suspended'; }
+}
+
+function checkAccountSuspension(id: string | undefined, payload: any, self: boolean) {
+  if (!id) return;
+  const errors = [payload, ...(Array.isArray(payload?.errors) ? payload.errors : [])];
+  const suspended = errors.some(error => {
+    const message = [error?.detail, error?.message, error?.title, error?.error_description].filter(value => typeof value === 'string').join(' ');
+    if (Number(error?.code) === 64 || /\b(?:your|the authenticat(?:ed|ing)) (?:X )?account (?:is|has been) suspended\b/i.test(message)) return true;
+    if (/\bthe user used for authentication is suspended\b/i.test(message)) return true;
+    if (error?.resource_id && String(error.resource_id) !== id) return false;
+    if (!self) return false;
+    return Number(error?.code) === 63 || [error?.reason, error?.error, error?.type].some(value => typeof value === 'string' && /(?:^|\/)(?:account[-_]suspended|suspended)$/i.test(value)) ||
+      /\b(?:account suspended|(?:account|user) (?:is|has been) suspended)\b/i.test(message);
+  });
+  if (suspended) {
+    accountStore.markSuspended(id);
+    throw new AccountSuspendedError();
   }
 }
 
@@ -232,6 +259,7 @@ async function uploadMedia(account: Account, url: string): Promise<string> {
   if (!["image/jpeg", "image/png", "image/webp"].includes(type)) throw new HttpError(400, "仅支持 jpg/png/webp 图片。");
   const bytes = Buffer.from(await image.arrayBuffer());
   if (!bytes.length || bytes.length > 5 * 1024 * 1024) throw new HttpError(400, "图片为空或超过 5 MB。");
+  if (accountStore.isInvalid(account.user.id)) throw new AccountSuspendedError();
 
   let result: Response;
   const scope = apiCircuit.key('/2/media/upload', 'POST', `Bearer ${account.accessToken}`);
@@ -248,9 +276,12 @@ async function uploadMedia(account: Account, url: string): Promise<string> {
   if (!result.ok) {
     if (result.status === 429 || result.status >= 500) apiCircuit.failure(scope, result.status, rateLimitDelay(result.headers));
     else apiCircuit.reject(scope);
-    throw new HttpError(result.status === 429 ? 429 : 502, `X 图片上传失败（HTTP ${result.status}）。`);
+    checkAccountSuspension(account.user.id, payload, false);
+    const status = [402, 429].includes(result.status) ? result.status : 502;
+    throw new HttpError(status, `X 图片上传失败（HTTP ${result.status}）。`);
   }
   apiCircuit.success(scope);
+  checkAccountSuspension(account.user.id, payload, false);
   const mediaId = payload.data?.media_id_string ?? payload.data?.id;
   if (!mediaId) throw new HttpError(502, "X 未返回 media_id。");
   return String(mediaId);
@@ -266,7 +297,8 @@ function cookie(req: IncomingMessage, name: string) {
 }
 
 /** 调用 X API，限制超时并转换可安全暴露的错误。 */
-async function xRequest(path: string, init: RequestInit = {}) {
+async function xRequest(path: string, init: RequestInit = {}, accountId?: string) {
+  if (accountId && accountStore.isInvalid(accountId)) throw new AccountSuspendedError();
   let response: Response;
   const scope = apiCircuit.key(path, init.method || 'GET', new Headers(init.headers).get('authorization') || '');
   if (!apiCircuit.allow(scope)) throw new HttpError(429, 'X API 熔断冷却中，暂不发送请求。', { 'retry-after': '900' });
@@ -277,15 +309,18 @@ async function xRequest(path: string, init: RequestInit = {}) {
       redirect: "error",
       signal: AbortSignal.timeout(15000),
     });
-  } catch {
+  } catch (error) {
     apiCircuit.failure(scope, 503);
-    throw new HttpError(502, "无法连接 X API，请检查网络后重试。");
+    const failure = new HttpError(502, "无法连接 X API，请检查网络后重试。");
+    if (['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(error.cause?.code)) failure.code = 'follow_api_unavailable';
+    throw failure;
   }
   const payload: any = await response.json().catch(() => ({}));
 
   if (!response.ok) {
     if (response.status === 429 || response.status >= 500) apiCircuit.failure(scope, response.status, rateLimitDelay(response.headers));
     else apiCircuit.reject(scope);
+    checkAccountSuspension(accountId, payload, path === '/2/users/me');
     const forwarded: Record<string, string> = {};
 
     for (const name of [
@@ -302,7 +337,7 @@ async function xRequest(path: string, init: RequestInit = {}) {
     const message = path.startsWith("/2/oauth2/")
       ? `X OAuth 请求失败（${response.status}），请检查应用配置或重新授权。`
       : `X API 请求失败（${response.status}）：${String(payload.detail || payload.title || "请检查权限、额度和请求参数").slice(0, 500)}`;
-    throw new HttpError(
+    const error = new HttpError(
       response.status === 429
         ? 429
         : response.status >= 500
@@ -311,14 +346,19 @@ async function xRequest(path: string, init: RequestInit = {}) {
       message,
       forwarded,
     );
+    if (response.status === 401 || (response.status === 403 && /\/(?:client-forbidden|unsupported-authentication)$/.test(String(payload.type)))) {
+      error.code = 'follow_api_unavailable';
+    }
+    throw error;
   }
 
   apiCircuit.success(scope);
+  checkAccountSuspension(accountId, payload, path === '/2/users/me');
   return payload;
 }
 
 /** 根据应用类型请求 OAuth 令牌并校验结果。 */
-async function tokenRequest(params: URLSearchParams): Promise<Token> {
+async function tokenRequest(params: URLSearchParams, accountId?: string): Promise<Token> {
   const requestHeaders: Record<string, string> = {
     "Content-Type": "application/x-www-form-urlencoded",
   };
@@ -331,7 +371,7 @@ async function tokenRequest(params: URLSearchParams): Promise<Token> {
     method: "POST",
     headers: requestHeaders,
     body: params,
-  });
+  }, accountId);
 
   if (
     typeof result.access_token !== "string" ||
@@ -344,10 +384,10 @@ async function tokenRequest(params: URLSearchParams): Promise<Token> {
 }
 
 /** 使用用户令牌读取并校验当前授权账号。 */
-async function getMe(token: string): Promise<User> {
+async function getMe(token: string, accountId?: string): Promise<User> {
   const result = await xRequest("/2/users/me", {
     headers: { Authorization: `Bearer ${token}` },
-  });
+  }, accountId);
 
   if (
     !result.data ||
@@ -373,6 +413,7 @@ function fromToken(user: User, token: Token, previous?: Account): Account {
 /** 获取有效令牌，必要时合并并发刷新请求。 */
 async function usableAccount(id: string): Promise<Account> {
   const record = accountStore.getByUuid(id);
+  if (record?.invalid) throw new AccountSuspendedError();
   const current = record ? accountFromRecord(record) : undefined;
 
   if (!current) throw new HttpError(404, "未找到授权账号。");
@@ -388,9 +429,10 @@ async function usableAccount(id: string): Promise<Account> {
           grant_type: "refresh_token",
           refresh_token: current.refreshToken!,
         }),
+        id,
       );
       const updated = fromToken(current.user, token, current);
-      saveAccount(updated);
+      if (!accountStore.updateTokens(id, updated)) throw new AccountSuspendedError();
       return updated;
     })();
 
@@ -404,8 +446,10 @@ async function usableAccount(id: string): Promise<Account> {
 const page = readFileSync(new URL("./index.html", import.meta.url), "utf8");
 const consolePage = readFileSync(new URL("./console.html", import.meta.url), "utf8");
 const consoleLoops = new Map<string, ReturnType<typeof spawn> | null>();
-async function launchConsoleLoop(id: string, target = "") {
+const deletingAccounts = new Set<string>();
+async function launchConsoleLoop(id: string, target = "", copyProfile = false) {
   const account = accountStore.getByUuid(id);
+  if (account?.invalid) throw new AccountSuspendedError();
   if (!account?.authenticated) throw new HttpError(404, "未找到已授权账号");
   if (consoleLoops.has(id) || readConsole(dataDir, [account]).accounts.some(a => a.status === "running"))
     throw new HttpError(409, "该账号已有任务运行，请勿重复启动");
@@ -416,7 +460,7 @@ async function launchConsoleLoop(id: string, target = "") {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     fd = openSync(join(dir, id + ".log"), "a", 0o600);
     const child = spawn(process.execPath, ["scripts/loop/flow.ts", id, "--yes",
-      ...(target ? ["--target", target] : [])],
+      ...(target ? ["--target", target] : []), ...(copyProfile ? ["--clone"] : [])],
       { cwd: process.cwd(), detached: true, stdio: ["ignore", fd, fd] });
     consoleLoops.set(id, child);
     child.once("exit", () => { if (consoleLoops.get(id) === child) consoleLoops.delete(id); });
@@ -430,6 +474,46 @@ async function launchConsoleLoop(id: string, target = "") {
     consoleLoops.delete(id);
     throw new HttpError(502, "无法启动长 loop：" + (error instanceof Error ? error.message : String(error)));
   } finally { if (fd !== undefined) closeSync(fd); }
+}
+
+async function stopConsoleLoop(id: string): Promise<number> {
+  const pids = new Set<number>();
+  const child = consoleLoops.get(id);
+  if (child?.pid) pids.add(child.pid);
+  // 服务重启后仍可停止此前启动的 flow；只信任本地记录并复核实际命令。
+  const runtimePath = join(dataDir, 'runtime.sqlite');
+  if (existsSync(runtimePath)) {
+    const db = new DatabaseSync(runtimePath, { readOnly: true });
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_sessions'").get()) {
+        for (const row of db.prepare("SELECT pid FROM runtime_sessions WHERE account=? AND worker='flow' AND ended_at IS NULL").all(id)) pids.add(Number(row.pid));
+      }
+    } finally { db.close(); }
+  }
+  if (!pids.size) return 0;
+  const roots = processSnapshot().filter(row => pids.has(row.pid) &&
+    new RegExp('(?:^|[/\\s])scripts/loop/flow\\.ts\\s+' + id + '(?:\\s|$)').test(row.command));
+  await Promise.all(roots.map(row => stopProcessTree(row.pid)));
+  return roots.length;
+}
+
+function authorizedByUsername(username: string) {
+  const account = accountStore.getAuthorizedByUsername(username);
+  if (!account?.uuid) throw new HttpError(404, '未找到已授权账号');
+  return { ...account, uuid: account.uuid };
+}
+
+function cookieAccountStatus(record: { uuid: string; name: string | null; username: string; scope: string | null; expiresAt: number | null; chromeReady: boolean; invalid: boolean }) {
+  return {
+    user: { id: record.uuid, name: record.name ?? record.username, username: record.username },
+    scope: record.scope,
+    expiresAt: record.expiresAt,
+    chromeReady: record.chromeReady && !record.invalid,
+    invalid: record.invalid,
+    hasXChatPin: accountStore.hasXChatPin(record.uuid),
+    xchatPinBlocked: accountStore.isXChatPinBlocked(record.uuid),
+    hasCookie: ['json', 'txt'].some(ext => existsSync(join(dataDir, 'cookies', `${record.uuid}.${ext}`))),
+  };
 }
 let autoRunProcess: ReturnType<typeof spawn> | null = null;
 const followStore = new FollowStore(join(dataDir, "following.sqlite"));
@@ -447,10 +531,10 @@ async function sendFollow(accountId: string, targetId: string, accessToken: stri
     method: "POST",
     headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({ target_user_id: targetId }),
-  }); } catch (error) {
-    // A 429 response explicitly rejects this request; ambiguous transport and
+  }, accountId); } catch (error) {
+    // Explicit rejections release the target; ambiguous transport and
     // server errors keep the reservation to prevent a duplicate follow.
-    if (error instanceof HttpError && error.status === 429) followStore.clearUncertain(accountId, targetId);
+    if (error instanceof HttpError && ([402, 429].includes(error.status) || ['account_suspended', 'follow_api_unavailable'].includes(error.code))) followStore.clearUncertain(accountId, targetId);
     throw error;
   }
   if (!result.errors?.length && result.data?.pending_follow === true)
@@ -460,6 +544,7 @@ async function sendFollow(accountId: string, targetId: string, accessToken: stri
   return result;
 }
 
+let loginTestRunning = false;
 const server = createServer(async (req, res) => {
   headers(res);
 
@@ -568,7 +653,7 @@ const server = createServer(async (req, res) => {
       saveAccount(fromToken(user, token));
 
       // 测试环境只验证授权，不启动真实浏览器或关注任务。
-      if (shouldAutoStartAccountSession(token.scope || "", { nodeEnv: process.env.NODE_ENV, setting: process.env.X_AUTO_START_LOOP })) {
+      if (!accountStore.isInvalid(user.id) && shouldAutoStartAccountSession(token.scope || "", { nodeEnv: process.env.NODE_ENV, setting: process.env.X_AUTO_START_LOOP })) {
         try { await startAccountSession(user); }
         catch (error) { console.error(`已授权但无法启动账号会话：${error instanceof Error ? error.message : String(error)}`); }
       }
@@ -595,7 +680,7 @@ const server = createServer(async (req, res) => {
           sync = await syncFollowing(followStore, accountId, (token) => {
             const params = new URLSearchParams({ max_results: "1000" });
             if (token) params.set("pagination_token", token);
-            return xRequest(`/2/users/${accountId}/following?${params}`, { headers: authHeaders });
+            return xRequest(`/2/users/${accountId}/following?${params}`, { headers: authHeaders }, accountId);
           });
         } catch (error) {
           if (error instanceof HttpError) throw error;
@@ -603,17 +688,18 @@ const server = createServer(async (req, res) => {
         }
         const params = new URLSearchParams({ query: "arab", max_results: "10", "user.fields": "description,location,public_metrics,verified" });
         const result = await followFirstArabFollower(accountId, {
-          search: () => xRequest(`/2/users/search?${params}`, { headers: authHeaders }),
+          search: () => xRequest(`/2/users/search?${params}`, { headers: authHeaders }, accountId),
           followers: (id, nextToken) => {
             const followerParams = new URLSearchParams({ max_results: "1", "user.fields": "connection_status" });
             if (nextToken) followerParams.set("pagination_token", nextToken);
-            return xRequest(`/2/users/${id}/followers?${followerParams}`, { headers: authHeaders });
+            return xRequest(`/2/users/${id}/followers?${followerParams}`, { headers: authHeaders }, accountId);
           },
           knownStatus: (id) => followStore.status(accountId, id),
           follow: async (id) => {
             try {
               return await sendFollow(accountId, id, account.accessToken);
             } catch (error) {
+              if (error instanceof AccountSuspendedError) throw error;
               if (error instanceof HttpError)
                 throw new HttpError(error.status, `关注粉丝 ${id} 时出错：${error.message}；重试前请先检查关注状态。`, error.headers);
               throw error;
@@ -638,9 +724,13 @@ const server = createServer(async (req, res) => {
       if (runningFollow.has(accountId)) throw new HttpError(409, "该账号的关注任务正在运行。");
       runningFollow.add(accountId);
       try {
-        const account = await usableAccount(accountId);
+        const account = await usableAccount(accountId).catch(error => {
+          // Refresh and permission checks happen before the follow is sent.
+          if (error instanceof HttpError && [400, 401, 403, 502].includes(error.status)) error.code = 'follow_api_unavailable';
+          throw error;
+        });
         if (!account.scope?.split(/\s+/).includes("follows.write"))
-          throw new HttpError(403, "账号缺少关注权限，请重新授权并授予关注权限。");
+          throw Object.assign(new HttpError(403, "账号缺少关注权限，请重新授权并授予关注权限。"), { code: 'follow_api_unavailable' });
         const result = await sendFollow(accountId, targetId, account.accessToken);
         json(res, 200, result);
       } finally {
@@ -649,13 +739,51 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    const usernameMatch = url.pathname.match(/^\/api\/accounts\/by-username\/([A-Za-z0-9_]{1,15})\/(browser-status|xchat-pin)$/);
     const pinMatch = url.pathname.match(/^\/api\/accounts\/(\d{1,19})\/xchat-pin$/);
-    if (req.method === 'POST' && pinMatch) {
-      if (req.headers.origin !== origin || req.headers['x-local-request'] !== '1') throw new HttpError(403, 'Invalid local request');
+    if (req.method === 'POST' && (pinMatch || usernameMatch?.[2] === 'xchat-pin')) {
+      if (req.headers['x-local-request'] !== '1' || (req.headers.origin && req.headers.origin !== origin) || (!usernameMatch && req.headers.origin !== origin)) throw new HttpError(403, 'Invalid local request');
       const { pin } = await readJsonBody(req);
       if (pin !== null && (typeof pin !== 'string' || !/^\d{4}$/.test(pin))) throw new HttpError(400, 'PIN 必须是四位数字');
-      if (!accountStore.setXChatPin(pinMatch[1], pin)) throw new HttpError(404, '未找到已授权账号');
+      const id = pinMatch ? pinMatch[1] : authorizedByUsername(usernameMatch![1]).uuid;
+      if (!accountStore.setXChatPin(id, pin)) throw new HttpError(404, '未找到已授权账号');
       json(res, 200, { hasXChatPin: pin !== null });
+      return;
+    }
+
+    if (req.method === "POST" && ["/api/browser/login-test", "/api/browser/create-window"].includes(url.pathname)) {
+      if (req.headers["x-local-request"] !== "1" || (req.headers.origin && req.headers.origin !== origin))
+        throw new HttpError(403, "Invalid local request");
+      if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) throw new HttpError(415, "请提交 JSON 请求");
+      const body = await readJsonBody(req, 16_384);
+      const apiUrl = process.env.BITBROWSER_API_URL || "http://127.0.0.1:54345";
+      if (url.pathname === "/api/browser/create-window") {
+        let credentials;
+        try { credentials = parseBitWindowCredentials(body?.credentials); }
+        catch (error) { throw new HttpError(400, error instanceof Error ? error.message : "账号凭据格式无效"); }
+        let window;
+        try { window = await createBitBrowserAccountWindow(credentials, apiUrl); }
+        catch { throw new HttpError(503, "未能确认窗口创建成功，请检查比特浏览器本地 API 和窗口列表。"); }
+        const message = window.verified ? "窗口已创建，三项凭据已核对。" : "窗口已创建，暂时无法核对三项凭据。";
+        json(res, 201, { ...window, message });
+        return;
+      }
+      if (loginTestRunning) throw new HttpError(409, "已有登录测试在进行");
+      let credentials;
+      try { credentials = parseLoginTestInput(body?.credentials); }
+      catch (error) { throw new HttpError(400, error instanceof Error ? error.message : "登录测试格式无效"); }
+      loginTestRunning = true;
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      res.once("close", cancel);
+      try {
+        if (res.destroyed) cancel();
+        const result = await testBitBrowserLogin(credentials, apiUrl, controller.signal);
+        if (!res.destroyed) json(res, result.status === "browser_unavailable" ? 503 : 200, result);
+      } finally {
+        res.off("close", cancel);
+        loginTestRunning = false;
+      }
       return;
     }
 
@@ -692,9 +820,29 @@ const server = createServer(async (req, res) => {
         throw new HttpError(403, "Invalid local request");
       const body = await readJsonBody(req);
       if (body.confirm !== true) throw new HttpError(400, "请确认启动所有账号");
-      const results = await startAllConsoleLoops(accountStore.list(), launchConsoleLoop);
+      const results = await startAllConsoleLoops(accountStore.list(), id => launchConsoleLoop(id, "", body.copyProfile === true));
       const count = (status: string) => results.filter(item => item.status === status).length;
       json(res, 202, { results, message: `已启动 ${count("started")} 个，跳过 ${count("skipped")} 个，失败 ${count("failed")} 个` });
+      return;
+    }
+
+    const deleteAccountMatch = url.pathname.match(/^\/api\/console\/(\d{1,19})$/);
+    if (req.method === 'DELETE' && deleteAccountMatch) {
+      if (req.headers['x-local-request'] !== '1' || (req.headers.origin && req.headers.origin !== origin)) throw new HttpError(403, 'Invalid local request');
+      const id = deleteAccountMatch[1];
+      const account = accountStore.getByUuid(id);
+      if (!account) throw new HttpError(404, '未找到账号');
+      if (!account.invalid) throw new HttpError(409, '只能删除失效账号');
+      if (deletingAccounts.has(id)) throw new HttpError(409, '该账号正在删除');
+      deletingAccounts.add(id);
+      try {
+        await stopConsoleLoop(id);
+        const deletedWindows = await deleteBitAccountWindows(id, dataDir).catch(error => {
+          throw new HttpError(error instanceof BitWindowInUseError ? 409 : 502, `窗口清理失败：${error.message}`);
+        });
+        accountStore.deleteInvalid(id);
+        json(res, 200, { deletedWindows, message: `已删除 @${account.username}，清理 ${deletedWindows} 个窗口` });
+      } finally { deletingAccounts.delete(id); }
       return;
     }
 
@@ -704,21 +852,8 @@ const server = createServer(async (req, res) => {
         throw new HttpError(403, "Invalid local request");
       const id = stopLoopMatch[1];
       if (!accountStore.getByUuid(id)) throw new HttpError(404, "未找到账号");
-      const pids = new Set<number>();
-      const child = consoleLoops.get(id);
-      if (child?.pid) pids.add(child.pid);
-      // 服务重启后仍可停止此前启动的 flow；只信任本地记录并复核实际命令。
-      const runtimePath = join(dataDir, "runtime.sqlite");
-      if (existsSync(runtimePath)) {
-        const db = new DatabaseSync(runtimePath, { readOnly: true });
-        try {
-          for (const row of db.prepare("SELECT pid FROM runtime_sessions WHERE account=? AND worker='flow' AND ended_at IS NULL").all(id)) pids.add(Number(row.pid));
-        } finally { db.close(); }
-      }
-      const roots = processSnapshot().filter(row => pids.has(row.pid) &&
-        new RegExp("(?:^|[/\\s])scripts/loop/flow\\.ts\\s+" + id + "(?:\\s|$)").test(row.command));
-      await Promise.all(roots.map(row => stopProcessTree(row.pid)));
-      json(res, 200, { message: roots.length ? "账号任务已停止，队列和断点已保留" : "账号没有可停止的长 loop", stopped: roots.length });
+      const stopped = await stopConsoleLoop(id);
+      json(res, 200, { message: stopped ? "账号任务已停止，队列和断点已保留" : "账号没有可停止的长 loop", stopped });
       return;
     }
 
@@ -728,12 +863,13 @@ const server = createServer(async (req, res) => {
         throw new HttpError(403, "Invalid local request");
       const id = startLoopMatch[1];
       const account = accountStore.getByUuid(id);
+      if (account?.invalid) throw new AccountSuspendedError();
       if (!account?.authenticated) throw new HttpError(404, "未找到已授权账号");
       const body = await readJsonBody(req);
       const target = typeof body.target === "string" ? body.target.trim().replace(/^@/, "") : "";
       if (target && !/^[A-Za-z0-9_]{1,15}$/.test(target)) throw new HttpError(400, "目标用户名无效");
       if (body.confirm !== true) throw new HttpError(400, "请确认启动长 loop");
-      json(res, 202, await launchConsoleLoop(id, target));
+      json(res, 202, await launchConsoleLoop(id, target, body.copyProfile === true));
       return;
     }
 
@@ -790,7 +926,7 @@ const server = createServer(async (req, res) => {
         mediaIds = media_ids;
       }
       const trimmed = text.trim();
-      if ((!trimmed && !mediaIds.length) || trimmed.length > 280)
+      if ((!trimmed && !mediaIds.length) || twitterText.parseTweet(trimmed).weightedLength > 280)
         throw new HttpError(400, "text 必须为 1–280 字符，或提供图片。");
       const body: Record<string, unknown> = { text: trimmed };
       if (mediaIds.length) body.media = { media_ids: mediaIds };
@@ -798,7 +934,7 @@ const server = createServer(async (req, res) => {
         method: "POST",
         headers: { Authorization: `Bearer ${account.accessToken}`, "Content-Type": "application/json" },
         body: JSON.stringify(body),
-      });
+      }, account.user.id);
       json(res, 200, result);
       return;
     }
@@ -819,7 +955,7 @@ const server = createServer(async (req, res) => {
         method: "POST",
         headers: { Authorization: `Bearer ${account.accessToken}`, "Content-Type": "application/json" },
         body: JSON.stringify({ text: text.trim() }),
-      });
+      }, account.user.id);
       json(res, 200, result);
       return;
     }
@@ -844,6 +980,13 @@ const server = createServer(async (req, res) => {
     if (req.headers["x-local-request"] !== "1")
       throw new HttpError(403, "Missing local request header");
 
+    if (usernameMatch?.[2] === 'browser-status') {
+      const account = authorizedByUsername(usernameMatch[1]);
+      const browser = await bitBrowserStatus(account.uuid, dataDir).catch(() => ({ windowStatus: 'unavailable', browserReady: false }));
+      json(res, 200, { ...cookieAccountStatus(account), ...browser, browserReady: browser.browserReady && !account.invalid });
+      return;
+    }
+
     if (url.pathname === "/api/console" || url.pathname.startsWith("/api/console/")) {
       const id = url.pathname === '/api/console' ? undefined : url.pathname.slice('/api/console/'.length);
       const accounts = accountStore.list();
@@ -857,7 +1000,7 @@ const server = createServer(async (req, res) => {
     if (url.pathname === "/api/accounts") {
       json(res, 200, {
         accounts: accountStore.list().flatMap((record) => {
-          const account = accountFromRecord(record);
+          const account = record.invalid ? undefined : accountFromRecord(record);
           return account ? [{
             user: account.user,
             expiresAt: account.expiresAt,
@@ -870,15 +1013,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/cookies") {
-      const accounts = accountStore.list().filter((record) => record.uuid && record.authenticated).map((record) => ({
-        user: { id: record.uuid, name: record.name ?? record.username, username: record.username },
-        scope: record.scope,
-        expiresAt: record.expiresAt,
-        chromeReady: record.chromeReady,
-        hasXChatPin: accountStore.hasXChatPin(record.uuid!),
-        xchatPinBlocked: accountStore.isXChatPinBlocked(record.uuid!),
-        hasCookie: existsSync(join(dataDir, "cookies", `${record.uuid}.json`)) || existsSync(join(dataDir, "cookies", `${record.uuid}.txt`)),
-      }));
+      const accounts = accountStore.list().flatMap(record => record.uuid && record.authenticated ? [cookieAccountStatus({ ...record, uuid: record.uuid })] : []);
       json(res, 200, { accounts });
       return;
     }
@@ -894,7 +1029,8 @@ const server = createServer(async (req, res) => {
       const account = await usableAccount(lookup[1]);
       if (!account.scope?.split(/\s+/).includes("users.read")) throw new HttpError(403, "账号缺少用户读取权限，请重新授权。");
       const params = new URLSearchParams({ usernames: names.join(",") });
-      const result = await xRequest(`/2/users/by?${params}`, { headers: { Authorization: `Bearer ${account.accessToken}` } });
+      if (url.searchParams.get("user.fields") === "public_metrics") params.set("user.fields", "public_metrics");
+      const result = await xRequest(`/2/users/by?${params}`, { headers: { Authorization: `Bearer ${account.accessToken}` } }, account.user.id);
       json(res, 200, result); return;
     }
 
@@ -918,7 +1054,7 @@ const server = createServer(async (req, res) => {
       if (expansions) params.set("expansions", expansions);
       const mediaFields = url.searchParams.get("media.fields");
       if (mediaFields) params.set("media.fields", mediaFields);
-      const result = await xRequest(`/2/users/${timeline[2]}/tweets?${params}`, { headers: { Authorization: `Bearer ${account.accessToken}` } });
+      const result = await xRequest(`/2/users/${timeline[2]}/tweets?${params}`, { headers: { Authorization: `Bearer ${account.accessToken}` } }, account.user.id);
       json(res, 200, result); return;
     }
 
@@ -927,7 +1063,7 @@ const server = createServer(async (req, res) => {
       const account = await usableAccount(tweetMedia[1]);
       if (!account.scope?.split(/\s+/).includes("tweet.read")) throw new HttpError(403, "账号缺少读取推文权限，请重新授权。");
       const params = new URLSearchParams({ "tweet.fields": "attachments", expansions: "attachments.media_keys", "media.fields": "type,url,preview_image_url" });
-      const result = await xRequest(`/2/tweets/${tweetMedia[2]}?${params}`, { headers: { Authorization: `Bearer ${account.accessToken}` } });
+      const result = await xRequest(`/2/tweets/${tweetMedia[2]}?${params}`, { headers: { Authorization: `Bearer ${account.accessToken}` } }, account.user.id);
       const images = (result.includes?.media || [])
         .filter((m: { type?: string; url?: string }) => m.type === "photo" && typeof m.url === "string")
         .map((m: { url: string }) => m.url);
@@ -952,10 +1088,10 @@ const server = createServer(async (req, res) => {
 
     if (match[2] === "search") {
       const query = (url.searchParams.get("query") || "").trim();
-      if (!/^[A-Za-z0-9_' ]{1,50}$/.test(query)) {
+      if (!isUserSearchQuery(query)) {
         throw new HttpError(
           400,
-          "搜索词需为 1–50 个英文字母、数字、空格、下划线或单引号。",
+          "搜索词需为 1–50 个字符，可使用英文字母、阿拉伯字母及附标、数字、空格、下划线或单引号。",
         );
       }
 
@@ -979,7 +1115,7 @@ const server = createServer(async (req, res) => {
 
       const result = await xRequest(`/2/users/search?${params}`, {
         headers: { Authorization: `Bearer ${account.accessToken}` },
-      });
+      }, account.user.id);
       if (location || language) {
         const users = Array.isArray(result.data) ? result.data : [];
         const matchingUsers = location
@@ -1017,6 +1153,7 @@ const server = createServer(async (req, res) => {
                 {
                   headers: { Authorization: `Bearer ${account.accessToken}` },
                 },
+                account.user.id,
               );
               examined++;
               const posts = Array.isArray(timeline.data) ? timeline.data : [];
@@ -1069,6 +1206,7 @@ const server = createServer(async (req, res) => {
                 });
               }
             } catch (error) {
+              if (error instanceof AccountSuspendedError) throw error;
               const reason =
                 error instanceof HttpError ? error.message : "读取帖子失败";
               unknown.push({ user, reason });
@@ -1122,7 +1260,7 @@ const server = createServer(async (req, res) => {
     const account = await usableAccount(match[1]);
 
     if (match[2] === "me") {
-      json(res, 200, { data: await getMe(account.accessToken) });
+      json(res, 200, { data: await getMe(account.accessToken, account.user.id) });
       return;
     }
 
@@ -1132,7 +1270,7 @@ const server = createServer(async (req, res) => {
 
     const result = await xRequest(`/2/users/${match[3]}/followers?${params}`, {
       headers: { Authorization: `Bearer ${account.accessToken}` },
-    });
+    }, account.user.id);
     json(res, 200, result);
   } catch (error) {
     const e =
@@ -1142,7 +1280,7 @@ const server = createServer(async (req, res) => {
 
     for (const [name, value] of Object.entries(e.headers))
       res.setHeader(name, value);
-    json(res, e.status, { error: e.message });
+    json(res, e.status, { error: e.message, ...(e.code ? { code: e.code } : {}) });
   }
 });
 

@@ -5,6 +5,12 @@ export function parseHandle(value: string): string {
   return handle;
 }
 
+export function assertBioLinksIntact(bio: string): void {
+  if (/\bhttps?:\/\/(?:\s*https?:\/\/|\s+(?:[a-z0-9-]+\.)+[a-z]{2,}\b)/i.test(bio)) {
+    throw new Error('读取到的简介含拆开的网址或重复的协议前缀，已停止，尚未提交资料。');
+  }
+}
+
 /** Restrict downloads to X's image CDN and ask for the original-sized avatar. */
 export function originalAvatarUrl(value: string): string {
   const url = new URL(value);

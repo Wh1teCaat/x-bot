@@ -1,5 +1,6 @@
 /** 在浏览器中打开用户主页，读取公开的关注数和粉丝数。 */
 import type { Page } from 'playwright';
+import { actionDelay } from '../browser/action-delay.ts';
 
 /** 从主页文本中提取计数，例如 "1,234 Followers"、"1.2K 关注"。 */
 export function parseProfileCount(text: unknown): number | undefined {
@@ -31,10 +32,11 @@ export function profileCountsFromText(followersText: unknown, followingText: unk
 
 /**
  * 打开一个用户主页并读取粉丝/关注数。
- * 调用者负责相邻访问之间的延迟和限流检查。
+ * 打开主页前随机等待，再检查限流状态。
  */
 export async function readProfileCounts(page: Page, username: string, guard: () => void | Promise<void> = () => {}): Promise<ProfileCounts> {
   if (!/^[A-Za-z0-9_]{1,15}$/.test(username)) throw new Error('用户名无效');
+  await actionDelay(page);
   await guard();
   await page.goto(`https://x.com/${username}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.getByTestId('UserName').first().waitFor({ state: 'visible', timeout: 15000 });

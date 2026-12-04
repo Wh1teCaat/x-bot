@@ -1,5 +1,6 @@
-/** 保留原帖回复菜单的浏览器关注实现，供旧流程参考。 */
+/** 通过原帖回复菜单执行浏览器关注。 */
 import { actionDelay } from '../browser/action-delay.ts';
+import { readBrowserAccountPath } from '../account/account-readiness.ts';
 
 // Only interact with a reply whose timestamp URL matches the exported reply ID
 // and author. The page can contain unrelated recommendations and quoted posts.
@@ -11,15 +12,15 @@ export function matchThreadReply(path, candidate) {
 }
 
 /** 在原帖中查找目标回复、关注并持久化每次确认结果。 */
-export async function followFromThread(page, post, candidates, store, save, guard = () => {}, { maxNewFollows = Infinity, expectedAccount = null } = {}) {
+export async function followFromThread(page, post, candidates, store, save, guard = () => {}, { maxNewFollows = Infinity, expectedAccount = null, beforeFollow = async () => {} } = {}) {
   if (!candidates.length) return { matched: [], unresolved: [] };
   await actionDelay(page);
+  await guard();
   await page.goto(post.url, { waitUntil: 'domcontentloaded' });
   await page.getByTestId('tweet').first().waitFor({ state: 'visible', timeout: 30000 });
-  const accountLink = page.getByTestId('AppTabBar_Profile_Link');
-  const accountHref = await accountLink.getAttribute('href', { timeout: 15000 });
-  if (!/^\/[A-Za-z0-9_]{1,15}$/.test(accountHref || '')) throw new Error('无法确认当前登录账号');
-  const account = accountHref.slice(1).toLowerCase();
+  const accountHref = (await readBrowserAccountPath(page))?.toLowerCase();
+  if (!accountHref) throw new Error('无法确认当前登录账号');
+  const account = accountHref.slice(1);
   if (expectedAccount && account !== expectedAccount.toLowerCase()) throw new Error('登录账号与本轮已处理的账号不同');
   const remaining = new Map();
   for (const candidate of candidates) {
@@ -60,7 +61,7 @@ export async function followFromThread(page, post, candidates, store, save, guar
       const userName = stableCard.getByTestId('User-Name').first();
       const authorHref = await userName.locator('a').first().getAttribute('href').catch(() => null);
       if (authorHref?.toLowerCase() !== `/${key}`) throw new Error(`无法核对 @${candidate.username} 的回复作者`);
-      if ((await accountLink.getAttribute('href', { timeout: 15000 }))?.toLowerCase() !== `/${account}`) throw new Error('登录账号已变化，停止关注');
+      if ((await readBrowserAccountPath(page))?.toLowerCase() !== accountHref) throw new Error('无法确认当前登录账号，停止关注');
       const previous = store.status(account, key);
       if (previous) {
         if (previous === 'uncertain') throw new Error(`@${candidate.username} 之前的关注结果不明确，请先人工核实`);
@@ -68,7 +69,7 @@ export async function followFromThread(page, post, candidates, store, save, guar
         remaining.delete(key); await save({ matched, unresolved: [...remaining.keys()] }); continue;
       }
       const caret = stableCard.getByTestId('caret').first();
-      await actionDelay(page); await caret.click({ timeout: 10000 });
+      await actionDelay(page); await guard(); await caret.click({ timeout: 10000 });
       const name = candidate.username;
       const following = page.getByRole('menuitem', { name: new RegExp(`^(Unfollow|取消关注) @${name}$`, 'i') });
       const pending = page.getByRole('menuitem', { name: new RegExp(`^(Cancel follow request|取消关注请求) @${name}$`, 'i') });
@@ -81,13 +82,16 @@ export async function followFromThread(page, post, candidates, store, save, guar
       }
       const button = page.getByRole('menuitem', { name: new RegExp(`^(Follow|关注) @${name}$`, 'i') });
       if (await button.count() !== 1 || !await button.isVisible()) throw new Error(`无法唯一识别 @${name} 的关注菜单`);
-      if (!store.reserve(account, key)) throw new Error(`@${name} 已被其他任务处理，请先核实`);
       await actionDelay(page);
       await guard();
+      await beforeFollow();
+      if ((await readBrowserAccountPath(page))?.toLowerCase() !== accountHref) throw new Error('无法确认当前登录账号，停止关注');
+      if (!store.reserve(account, key)) throw new Error(`@${name} 已被其他任务处理，请先核实`);
       await button.click({ timeout: 10000 });
       await guard();
       // Reopening this exact reply menu checks whether the relationship changed.
       await actionDelay(page);
+      await guard();
       await caret.click({ timeout: 10000 });
       let status;
       try { await following.or(pending).first().waitFor({ state: 'visible', timeout: 8000 }); }
@@ -105,7 +109,7 @@ export async function followFromThread(page, post, candidates, store, save, guar
     stagnant = seenReplies.size === before ? stagnant + 1 : 0;
     if (remaining.size) {
       console.log(`已扫描 ${seenReplies.size} 条回复，剩余 ${remaining.size} 人；继续滚动（${moves + 1}/100）。`);
-      await actionDelay(page); await page.mouse.wheel(0, 1200); await page.waitForTimeout(1800); moves++;
+      await actionDelay(page); await guard(); await page.mouse.wheel(0, 1200); await page.waitForTimeout(1800); moves++;
     }
   }
   const unresolved = [...remaining.keys()];

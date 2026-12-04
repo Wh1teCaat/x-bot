@@ -56,10 +56,11 @@ export async function readExporterHistory(page: Page): Promise<ExporterHistorySn
 /** 仅向空白测试窗口写入完整历史；所有表在同一事务中提交。 */
 export async function writeExporterHistory(page: Page, snapshot: ExporterHistorySnapshot): Promise<void> {
   checkOrigin(page);
-  if (!snapshot || !Number.isInteger(snapshot.version) || STORES.some(name => !Array.isArray(snapshot.stores?.[name]))) throw new Error('源历史快照无效');
+  if (!snapshot || !Number.isSafeInteger(snapshot.version) || snapshot.version < 1 || STORES.some(name => !Array.isArray(snapshot.stores?.[name]))) throw new Error('源历史快照无效');
   await page.evaluate(async ({ database, names, snapshot }) => {
     const current = (await indexedDB.databases()).find(item => item.name === database);
-    if (current && Number(current.version) > snapshot.version) throw new Error('目标扩展历史版本高于来源，未导入');
+    // IndexedDB 不能降级；已有窗口保留其版本，并在导入事务中核对表结构。
+    const version = Math.max(current?.version ?? 0, snapshot.version);
     if (current) {
       const existing = await new Promise<IDBDatabase>((ok, no) => { const q = indexedDB.open(database); q.onsuccess = () => ok(q.result); q.onerror = () => no(q.error); });
       try {
@@ -73,12 +74,12 @@ export async function writeExporterHistory(page: Page, snapshot: ExporterHistory
       } finally { existing.close(); }
     }
     const db = await new Promise<IDBDatabase>((ok, no) => {
-      const q = indexedDB.open(database, snapshot.version);
+      const q = indexedDB.open(database, version);
       q.onupgradeneeded = () => { for (const name of names) if (!q.result.objectStoreNames.contains(name)) q.result.createObjectStore(name); };
       q.onsuccess = () => ok(q.result); q.onerror = () => no(q.error); q.onblocked = () => no(new Error('目标历史数据库被占用，请关闭其他扩展页面'));
     });
     try {
-      if (db.version !== snapshot.version || names.some(name => !db.objectStoreNames.contains(name) && snapshot.stores[name].length)) throw new Error('目标扩展历史版本不兼容');
+      if (names.some(name => !db.objectStoreNames.contains(name) && snapshot.stores[name].length)) throw new Error('目标扩展历史版本不兼容');
       await new Promise<void>((ok, no) => {
         const present = names.filter(name => db.objectStoreNames.contains(name));
         if (!present.length) { ok(); return; }

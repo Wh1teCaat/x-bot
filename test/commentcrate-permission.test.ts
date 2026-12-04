@@ -16,7 +16,7 @@ test('does not attempt an interactive permission request in headless mode', asyn
 
 test('waits for the user to grant permission and gives actionable timeout', async () => {
   let evals = 0, brought = false;
-  const page = { evaluate: async () => { evals++; return false; }, bringToFront: async () => { brought = true; }, waitForFunction: async () => { throw new Error('timeout'); } };
+  const page = { evaluate: async () => { evals++; return false; }, bringToFront: async () => { brought = true; }, waitForTimeout: async () => {}, waitForFunction: async () => { throw new Error('timeout'); } };
   await assert.rejects(ensureCommentCratePermission(page as any, { timeoutMs: 1 }), /授权未完成/);
   assert.equal(evals, 2);
   assert.equal(brought, true);

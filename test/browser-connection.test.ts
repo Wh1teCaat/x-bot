@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { chromium } from 'playwright';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { verifyTestingListener } from '../scripts/browser/browser-connection.ts';
+import { connectBitBrowserCDP, usesPageDownloads, verifyTestingListener } from '../scripts/browser/browser-connection.ts';
 
 function runner(command, listeners = '123\n') {
   return async (file) => ({ stdout: file.endsWith('lsof') ? listeners : command });
@@ -18,6 +18,20 @@ test('accepts only a unique Google Chrome listener', async () => {
   await assert.rejects(verifyTestingListener(9222, runner(`${bundled}-imposter --remote-debugging-port=9222`), 'darwin'), /不是允许的/);
   await assert.rejects(verifyTestingListener(9222, runner(testing, '123\n456\n'), 'darwin'), /唯一/);
   await assert.rejects(verifyTestingListener(9222, runner(testing), 'linux'), /macOS/);
+});
+
+test('比特内核拒绝浏览器级下载设置时，重连时保留浏览器默认设置', async () => {
+  const options = [];
+  const browser = {} as Awaited<ReturnType<typeof chromium.connectOverCDP>>;
+  const connect = (async (_endpoint: string, opts: object) => {
+    options.push(opts);
+    if (options.length === 1) throw new Error('Protocol error (Browser.setDownloadBehavior): Browser context management is not supported.');
+    return browser;
+  }) as typeof chromium.connectOverCDP;
+  const result = await connectBitBrowserCDP('ws://127.0.0.1:9000/devtools/browser/mock', 1000, connect);
+  assert.equal(result, browser);
+  assert.equal(usesPageDownloads(result), true);
+  assert.deepEqual(options, [{ timeout: 1000 }, { timeout: 1000, noDefaults: true, isLocal: true }]);
 });
 
 test('比特浏览器仅接受指定窗口对应的 PID、资料目录和端口监听者', async () => {

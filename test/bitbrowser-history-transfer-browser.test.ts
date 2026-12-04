@@ -42,10 +42,23 @@ test('迁移扩展任务和分页数据，拒绝覆盖非空目标', { skip: pro
     assert.equal((await contexts[1].cookies('https://x.com')).some(cookie => cookie.name === 'auth_token'), false);
     let verify = await contexts[1].newPage(); await verify.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/manifest.json`);
     assert.equal(await resumeLatestFollowerTask(verify, 'alice'), null);
+    // 空闲窗口已升级：先恢复旧版空备份，再验证带任务的旧备份也能跨版本恢复。
+    await verify.evaluate(async () => {
+      const db = await new Promise<IDBDatabase>((ok, no) => {
+        const request = indexedDB.open('IGE24Store', 5);
+        request.onsuccess = () => ok(request.result);
+        request.onerror = () => no(request.error);
+      });
+      db.close();
+    });
+    const empty = await readExporterHistory(verify);
+    await writeExporterHistory(verify, { ...empty, version: 3 });
+    assert.deepEqual(await readExporterHistory(verify), empty);
     // 模拟备份后进程中断，重试不能将半成品当作原账号历史。
     await writeFile(join(root, 'bitbrowser-window-owners.json'), JSON.stringify({ version: 1, windows: { window: { owner: '2', transition: true } } }));
     await prepareBitWindowAccount(contexts[1], 'window', '1', undefined, root);
     verify = await contexts[1].newPage(); await verify.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/manifest.json`);
-    assert.deepEqual(await readExporterHistory(verify), snapshot);
+    assert.deepEqual(await readExporterHistory(verify), { ...snapshot, version: 5 });
+    await assert.rejects(writeExporterHistory(verify, snapshot), /目标历史非空/);
   } finally { await Promise.all(contexts.map(c => c.close())); await rm(root, { recursive: true, force: true }); }
 });

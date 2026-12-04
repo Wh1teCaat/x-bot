@@ -94,13 +94,13 @@ export function makeActivityApi(opts: {
 }
 
 /** 复用或创建指定账号的入站关注订阅。 */
-export async function ensureFollowSubscription(api: ActivityHttp, accountId: string): Promise<string> {
+export async function ensureFollowSubscription(api: ActivityHttp, accountId: string, createApi: ActivityHttp): Promise<string> {
   const response = await api(`/subscriptions?${new URLSearchParams({ user_id: accountId })}`);
   const result: any = await response.json();
   const list = Array.isArray(result.data) ? result.data : [];
   const found = list.some((item: any) => item.event_type === 'follow.follow' && item.filter?.user_id === accountId && (item.filter?.qualifiers?.direction === 'inbound' || item.filter?.direction === 'inbound'));
   if (!found) {
-    const created = await api('/subscriptions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event_type: 'follow.follow', filter: { user_id: accountId, qualifiers: { direction: 'inbound' } }, tag: 'follow-stream' }) });
+    const created = await createApi('/subscriptions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ event_type: 'follow.follow', filter: { user_id: accountId, qualifiers: { direction: 'inbound' } }, tag: 'follow-stream' }) });
     return `关注事件订阅已创建：${JSON.stringify(await created.json())}`;
   }
   return '已有关注事件订阅。';

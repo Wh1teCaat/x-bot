@@ -7,13 +7,14 @@ import { constants } from 'node:fs';
 import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { connectTestingBrowser } from '../browser/browser-connection.ts';
-import { accountReadiness } from './account-readiness.ts';
+import { accountReadiness, readBrowserAccountPath } from './account-readiness.ts';
 import { AccountPoolSlot } from './account-pool.ts';
 import { accountSocketPath } from './account-socket.ts';
 import { fingerprintFor } from '../browser/fingerprint.ts';
 import { ensureProfileFromChrome, ensureProfileFromTemplate, PROFILE_TEMPLATE_DIR } from '../browser/profile-template.ts';
 import { AccountStore } from '../../src/account-store.ts';
 import { acquireBrowserSlot } from '../browser/browser-slots.ts';
+import { pageAction } from '../browser/action-delay.ts';
 
 const [accountId, username] = process.argv.slice(2);
 if (process.argv.length !== 4 || !/^\d{1,19}$/.test(accountId || '') || !/^[A-Za-z0-9_]{1,15}$/.test(username || '')) {
@@ -29,6 +30,10 @@ await mkdir(join('.data', 'account-sessions'), { recursive: true, mode: 0o700 })
 let ownsLock = false, closing = false;
 let browserProcess, worker, store;
 let releaseBrowserSlot: (() => void) | undefined;
+
+function rejectSuspendedAccount() {
+  if (store.isInvalid(accountId)) throw new Error('X 账号已被封禁，跳过浏览器启动');
+}
 
 /** 原子获取账号锁，避免同一资料目录同时启动多个实例。 */
 async function acquireLock() {
@@ -67,13 +72,13 @@ async function checkBrowser(port: number): Promise<void> {
     if (!context) throw new Error('未找到浏览器上下文');
     const page = context.pages().find(p => /^https:\/\/x\.com(?:\/|$)/.test(p.url()));
     if (!page) throw new Error('请在该浏览器打开 X 并登录');
-    const href = await page.getByTestId('AppTabBar_Profile_Link').getAttribute('href', { timeout: 5000 }).catch(() => null);
+    const href = await readBrowserAccountPath(page, 5000);
     const status = accountReadiness(href, username, false);
     if (status === 'login') throw new Error(`请先登录 @${username}`);
     if (status === 'wrong_account') throw new Error(`浏览器登录账号与 @${username} 不一致`);
-    const helper = await context.newPage();
+    const helper = await pageAction(() => context.newPage());
     try {
-      await helper.goto('chrome-extension://haaahmifcccbgagmopbhbkgabgblmcbl/popup/popup.html', { timeout: 5000 });
+      await pageAction(() => helper.goto('chrome-extension://haaahmifcccbgagmopbhbkgabgblmcbl/popup/popup.html', { timeout: 5000 }), helper);
       const granted = await helper.evaluate(async () => {
         const api = (globalThis as any).chrome, crate = (globalThis as any).CommentCrate;
         const platform = crate?.platformsMeta?.PLATFORMS?.find(p => p.id === 'x');
@@ -82,7 +87,7 @@ async function checkBrowser(port: number): Promise<void> {
       if (!granted) throw new Error('请授予 CommentCrate 对 X 的访问权限');
     } catch (error) {
       throw new Error(`CommentCrate 未就绪：${error.message}`);
-    } finally { await helper.close().catch(() => {}); }
+    } finally { await pageAction(() => helper.close()).catch(() => {}); }
   } finally { await browser.close().catch(() => {}); }
 }
 
@@ -127,6 +132,8 @@ process.once('SIGTERM', shutdown);
 process.once('SIGINT', shutdown);
 
 try {
+  store = new AccountStore(resolve('.data'));
+  rejectSuspendedAccount();
   await acquireLock();
   releaseBrowserSlot = await acquireBrowserSlot(accountId, { cancelled: () => closing, onWait: () => console.log('五个浏览器槽位均忙，等待空闲槽位。') });
   await unlink(socketPath).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -139,20 +146,22 @@ try {
   // 不使用 Playwright 启动：直接执行 Chrome 命令，用户自行完成登录。
   const executable = process.env.X_BROWSER_EXECUTABLE || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   await access(executable, constants.X_OK);
+  rejectSuspendedAccount();
   const fp = fingerprintFor(accountId);
   browserProcess = spawn(executable, [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`,
     '--no-first-run', 'https://x.com/home', `--lang=${fp.locale}`, `--window-size=${fp.viewport.width},${fp.viewport.height}`], { stdio: 'ignore' });
   await new Promise<void>((resolve, reject) => { browserProcess.once('spawn', resolve); browserProcess.once('error', reject); });
   browserProcess.once('exit', () => shutdown());
-  store = new AccountStore(resolve('.data'));
   if (chromeCopy === 'repaired') store.upsert({ uuid: accountId, username, chromeReady: false });
   pool = new AccountPoolSlot({
     check: async () => {
+      rejectSuspendedAccount();
       if (store.getByUuid(accountId)?.chromeReady) return;
       await checkBrowser(port);
       store.upsert({ uuid: accountId, username, chromeReady: true });
     },
     run: () => new Promise<void>((resolve, reject) => {
+      rejectSuspendedAccount();
       worker = spawn(process.execPath, ['scripts/loop/run-loop.ts', '--account-id', accountId, '--username', username, '--cdp-port', String(port)], { stdio: 'inherit', detached: true });
       worker.once('error', reject);
       worker.once('exit', code => code === 0 ? resolve() : reject(new Error(`单轮任务停止，退出码 ${code ?? 'signal'}`)));

@@ -4,6 +4,7 @@ import type { Page } from 'playwright';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureExporter24Auth, readExporter24Gate, EXPORTER24_EXTENSION_ID } from './exporter24.ts';
 import { ExporterError } from './exporter-retry.ts';
+import { actionDelay, pageAction } from './action-delay.ts';
 
 export const FOLLOWER_BATCH_SIZE = 200;
 /** 导出节奏；关注速率由 Outbox worker 单独限制，这里只控制抓取批次间隔。 */
@@ -13,6 +14,7 @@ export const FOLLOWER_INTERVAL_MS = 15 * 60 * 1000;
 export async function stopFollowerBatchForRetry(page: Page): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
+    await actionDelay(page);
     await Promise.race([
       page.evaluate(async () => {
         const store = (globalThis as any).__followerStore;
@@ -98,6 +100,8 @@ async function readFollowerBatchOnce(page: Page, username: string, checkpoint: F
     url.search = checkpoint.taskId
       ? new URLSearchParams({ taskId: checkpoint.taskId, tab: 'follower' }).toString()
       : new URLSearchParams({ type: 'followers', username, confirmed: '1' }).toString();
+    await actionDelay(page);
+    await guard();
     await page.goto(url.toString(), { waitUntil: 'domcontentloaded' });
   }
   await attachFollowerStore(page);
@@ -117,6 +121,8 @@ async function readFollowerBatchOnce(page: Page, username: string, checkpoint: F
   }, { username, expected: checkpoint.taskId, offset: checkpoint.offset });
   saveTask(taskId);
   const target = checkpoint.offset + FOLLOWER_BATCH_SIZE;
+  await actionDelay(page);
+  await guard();
   await page.evaluate(async target => {
     const s = (globalThis as any).__followerStore;
     const manager = s.cooldownManager;
@@ -161,7 +167,7 @@ export class FollowerHistoryError extends ExporterError {
 /** 从扩展的历史数据库只读选出该博主最近更新的粉丝任务。 */
 export async function resumeLatestFollowerTask(page: Page, username: string): Promise<string | null> {
   if (!/^[A-Za-z0-9_]{1,15}$/.test(username)) throw new Error('用户名无效');
-  await page.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/history.html`, { waitUntil: 'domcontentloaded', timeout: 15000 });
+  await pageAction(() => page.goto(`chrome-extension://${EXPORTER24_EXTENSION_ID}/history.html`, { waitUntil: 'domcontentloaded', timeout: 15000 }), page);
   await page.locator('#ext-root').waitFor({ state: 'attached', timeout: 15000 });
   const read = page.evaluate(async (target) => {
     const deadline = Date.now() + 15000;

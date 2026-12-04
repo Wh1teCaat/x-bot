@@ -1,25 +1,23 @@
 /** 读取博主帖子并控制 CommentCrate 扫描和导出回复。 */
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { actionDelay } from '../browser/action-delay.ts';
+import { actionDelay, pageAction } from '../browser/action-delay.ts';
+import { usesPageDownloads } from '../browser/browser-connection.ts';
+import { saveBitBrowserCsv } from '../browser/bitbrowser-download.ts';
+import { bindTaskPage, getTaskPage } from '../browser/task-pages.ts';
 
 // 此对象只在浏览器扩展的页面执行上下文中存在，不在 Node 进程中使用。
 declare const chrome: any;
 
 const TAB_MARKER = 'x-bot-reply-collector';
 
-/** 优先复用 X 标签页，其次使用启动时的空白标签页。 */
-export async function getCollectorPage(context) {
-  const pages = context.pages();
-  const xPages = pages.filter(page => /^https:\/\/x\.com(?:\/|$)/.test(page.url()));
-  for (const page of xPages) {
-    if (await page.evaluate(key => sessionStorage.getItem(key) === '1', TAB_MARKER).catch(() => false)) return page;
+/** Main work always uses its explicitly bound page. */
+export async function getCollectorPage(context, boundPage?) {
+  if (boundPage) {
+    return bindTaskPage(context, boundPage, 'main');
   }
-  // The user asked to reuse an existing X tab. Never close unrelated tabs.
-  const existing = xPages.at(-1);
-  if (existing) return existing;
-  const page = pages.find(page => page.url() === 'about:blank') || await context.newPage();
-  await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30000 });
+  const page = await getTaskPage(context, 'main');
+  if (page.url() === 'about:blank') await pageAction(() => page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30000 }), page);
   return page;
 }
 
@@ -64,6 +62,7 @@ async function collectPosts(page, guard, limit = 10, author?: string) {
     unchanged = posts.size === before ? unchanged + 1 : 0;
     if (posts.size < limit) {
       await actionDelay(page);
+      await guard();
       await page.mouse.wheel(0, 1300);
       await page.waitForTimeout(1800);
     }
@@ -74,8 +73,8 @@ async function collectPosts(page, guard, limit = 10, author?: string) {
 /** 打开指定博主的公开主页，收集其本人帖子和回复数。 */
 export async function findBloggerPosts(page, blogger, guard = () => {}) {
   if (!/^[A-Za-z0-9_]{1,15}$/.test(blogger)) throw new Error('博主用户名无效');
-  await guard();
   await actionDelay(page);
+  await guard();
   await page.goto(`https://x.com/${blogger}`, { waitUntil: 'domcontentloaded' });
   await page.evaluate(key => sessionStorage.setItem(key, '1'), TAB_MARKER);
   await page.getByTestId('tweet').first().waitFor({ timeout: 30000 });
@@ -114,41 +113,64 @@ export async function panelAction(session, action) {
   } finally { await session.send('Runtime.releaseObject', { objectId: object.objectId }).catch(() => {}); }
 }
 
-/** 启动 CommentCrate 扫描并将结果下载到本地 CSV。 */
+class EmptyReplyScanError extends Error {}
+
+/** 只在目标扫描已结束且结果为零时重新加载一次。 */
 export async function scanAndExport(page, post, outputDir = '.data/reply-exports', guard = () => {}) {
+  try {
+    return await scanAndExportOnce(page, post, outputDir, guard);
+  } catch (error) {
+    if (!(error instanceof EmptyReplyScanError)) throw error;
+    await guard();
+    console.warn(`${error.message}；重新加载原帖后重试一次。`);
+    return scanAndExportOnce(page, post, outputDir, guard);
+  }
+}
+
+/** 启动 CommentCrate 扫描并将结果下载到本地 CSV。 */
+async function scanAndExportOnce(page, post, outputDir, guard) {
   const context = page.context();
-  let helper;
-  await guard();
+  let helper, session;
   await actionDelay(page);
+  await guard();
   await page.goto(post.url, { waitUntil: 'domcontentloaded' });
-  await page.bringToFront();
+  await guard();
+  await pageAction(() => page.bringToFront(), page);
   const postText = await page.locator('[data-testid="tweetText"]').first().innerText({ timeout: 5000 }).catch(() => '');
   // 帖子上的回复计数用于说明扩展实际扫到多少（X 的计数包含页面上未展开/被折叠的回复）。
   const replyLabel = await page.locator('[data-testid="reply"]').first().getAttribute('aria-label', { timeout: 3000 }).catch(() => null);
   const displayedReplies = Number(String(replyLabel || '').replace(/,/g, '').match(/\d+/)?.[0]) || undefined;
+  const expectedPostId = new URL(post.url).pathname.split('/').pop();
   try {
-    helper = await context.newPage();
-    await helper.goto(`chrome-extension://${EXTENSION_ID}/popup/popup.html`);
-    await page.bringToFront();
+    await guard();
+    helper = await pageAction(() => context.newPage());
+    await pageAction(() => helper.goto(`chrome-extension://${EXTENSION_ID}/popup/popup.html`), helper);
+    await pageAction(() => page.bringToFront(), page);
     // The extension itself injects its normal scripts only with previously granted site access.
-    const tabId = await helper.evaluate(async () => {
+    await actionDelay(helper);
+    const tabId = await helper.evaluate(async expectedId => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab?.id || !/^https:\/\/x\.com\//.test(tab.url || '')) throw new Error('未找到当前 X 标签页');
+      const url = tab?.url ? new URL(tab.url) : null;
+      if (!tab?.id || url?.origin !== 'https://x.com' || url.pathname.split('/').filter(Boolean).at(-1) !== expectedId) {
+        throw new Error('当前 X 标签页与待导出的帖子不匹配');
+      }
       const platform = globalThis.CommentCrate.platformsMeta.PLATFORMS.find(p => p.id === 'x');
       const perms = globalThis.CommentCrate.permissions.create(chrome);
       if (!await perms.has(platform)) throw new Error('CommentCrate 尚未获得 X 访问权限');
       try { await chrome.tabs.sendMessage(tab.id, { type: 'cc:status' }); }
       catch { await perms.inject(tab.id, platform); }
       return tab.id;
-    });
+    }, expectedPostId);
     const status = () => helper.evaluate(id => chrome.tabs.sendMessage(id, { type: 'cc:status' }), tabId);
-    const session = await context.newCDPSession(page);
+    session = await context.newCDPSession(page);
     for (let attempt = 0; attempt < 2; attempt++) {
       await guard();
       if (attempt) {
         await actionDelay(page);
+        await guard();
         await page.reload({ waitUntil: 'domcontentloaded' });
         await page.waitForTimeout(3000);
+        await actionDelay(helper);
         await helper.evaluate(async id => {
           const platform = globalThis.CommentCrate.platformsMeta.PLATFORMS.find(p => p.id === 'x');
           try { await chrome.tabs.sendMessage(id, { type: 'cc:status' }); }
@@ -160,12 +182,12 @@ export async function scanAndExport(page, post, outputDir = '.data/reply-exports
       await panelAction(session, 'open');
       await page.waitForTimeout(500);
       let current = await status();
-      const expectedPostId = new URL(post.url).pathname.split('/').pop();
       const activeForPost = s => ['running', 'waiting_visible', 'done'].includes(s?.state) && s?.target?.code === expectedPostId;
       if (['running', 'waiting_visible', 'done'].includes(current?.state) && !activeForPost(current)) throw new Error('插件中已有其他帖子任务，未重复启动扫描');
       if (activeForPost(current)) break;
       try {
         await actionDelay(page);
+        await guard();
         await panelAction(session, 'scan');
       } catch (error) {
         current = await status();
@@ -194,7 +216,7 @@ export async function scanAndExport(page, post, outputDir = '.data/reply-exports
       else if (lastCount > 0 && Date.now() - quietSince >= 5000) {
         // 帖子回复按用户要求：超过 5 秒没有新增评论就停止，保留已抓到的结果。
         console.log('超过 5 秒没有新增评论，停止扫描并下载已有结果。');
-        await helper.evaluate(id => chrome.tabs.sendMessage(id, { type: 'cc:stop' }), tabId).catch(() => {});
+        await pageAction(() => helper.evaluate(id => chrome.tabs.sendMessage(id, { type: 'cc:stop' }), tabId), helper).catch(() => {});
         for (let j = 0; j < 20; j++) {
           await page.waitForTimeout(500);
           current = await status();
@@ -205,29 +227,40 @@ export async function scanAndExport(page, post, outputDir = '.data/reply-exports
       await page.waitForTimeout(1000);
     }
     if (current?.state !== 'done') throw new Error(`扫描未完成：${current?.error || current?.state || '状态不可用'}；请检查页面。`);
-    if (!current.count) throw new Error('扫描结束但没有捕获评论，请检查页面。');
-    await actionDelay(page);
+    if (current.target?.code !== expectedPostId) throw new Error('结束的扫描与目标帖子不一致');
+    if (!current.count) {
+      const reason = /^[a-z0-9_]{1,60}$/i.test(current.stoppedWhy) ? current.stoppedWhy : '未知';
+      throw new EmptyReplyScanError(`CommentCrate 扫描完成但未捕获回复（帖子 ${expectedPostId}，显示回复数 ${displayedReplies ?? post.replies ?? '未知'}，停止原因 ${reason}）`);
+    }
     // 扫描刚结束时面板偶尔还没渲染出下载按钮，短重试几次再判定失败。
     for (let attempt = 0; ; attempt++) {
       try {
-        await panelAction(session, 'download');
+        await pageAction(() => panelAction(session, 'download'), page);
         break;
       } catch (error) {
         if (attempt >= 9) throw error;
         await page.waitForTimeout(500);
-        await panelAction(session, 'open').catch(() => {});
+        await pageAction(() => panelAction(session, 'open'), page).catch(() => {});
       }
     }
-    const downloadPromise = page.waitForEvent('download', { timeout: 30000 });
-    await actionDelay(page);
-    await panelAction(session, 'csv');
-    const file = await downloadPromise;
-    const failure = await file.failure();
-    if (failure) throw new Error(`下载失败：${failure}`);
     await mkdir(outputDir, { recursive: true });
     const id = new URL(post.url).pathname.split('/').pop();
     const destination = path.join(outputDir, `${id}-${Date.now()}.csv`);
-    await file.saveAs(destination);
+    const trigger = async () => {
+      await actionDelay(page);
+      await guard();
+      await panelAction(session, 'csv');
+    };
+    if (usesPageDownloads(context.browser())) await saveBitBrowserCsv(page, destination, trigger);
+    else {
+      const [file] = await Promise.all([page.waitForEvent('download', { timeout: 30000 }), trigger()]);
+      const failure = await file.failure();
+      if (failure) throw new Error(`下载失败：${failure}`);
+      await file.saveAs(destination);
+    }
     return { destination, count: current.count, stoppedWhy: current.stoppedWhy, expectedCount: displayedReplies, plan: current.plan || null, text: postText.trim().slice(0, 2000) };
-  } finally { if (helper) await helper.close().catch(() => {}); }
+  } finally {
+    await session?.detach().catch(() => {});
+    if (helper) await pageAction(() => helper.close()).catch(() => {});
+  }
 }
