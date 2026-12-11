@@ -4,10 +4,17 @@ import type { SetTimer, ClearTimer } from './event-work-queue.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { hasActivePageJob, hasTable, X_PAGE_COOLDOWN_MS } from '../browser/x-page-scope.ts';
 import { RateLimitCooldown, SqliteCooldownStore } from './rate-limit-cooldown.ts';
+import type { Exporter24LookupRetry } from '../browser/exporter-retry.ts';
 
 type RunRow = { id: string; status: string; stage: string; state: string; pid?: number | null };
 type JobRow = { id: string; status: string; owner_pid: number | null; attempts: number };
 type CircuitRow = { state: string; updated_at: string };
+
+function pendingExporterLookup(row?: RunRow): Exporter24LookupRetry | undefined {
+  if (row?.stage !== 'qualify') return;
+  const retry = JSON.parse(row.state).exporterLookupRetry as Exporter24LookupRetry | undefined;
+  if (retry && Number.isSafeInteger(retry.nextAt) && retry.nextAt! > 0) return retry;
+}
 
 // At most one verified follow is permitted while X is half-open.
 /** 组装持久化单轮队列、恢复探测和失败处理。 */
@@ -32,6 +39,7 @@ export function createLoopOrchestrator({ db, runId, pageScope, execute, probe, r
     .run(state, new Date(now()).toISOString(), pageScope, expected);
   const getJob = () => db.prepare('SELECT * FROM loop_jobs WHERE id=?').get(runId) as JobRow | undefined;
   const getRun = () => db.prepare('SELECT * FROM runs WHERE id=?').get(runId) as RunRow | undefined;
+  const getFailure = (stage?: string) => db.prepare("SELECT * FROM failure_jobs WHERE run_id=? AND stage=? AND status!='resolved' ORDER BY updated_at DESC LIMIT 1").get(runId, stage);
   const alive = pid => { if (!pid) return false; try { process.kill(pid, 0); return true; } catch (e) { return e.code !== 'ESRCH'; } };
   let finish, done = new Promise(resolve => { finish = resolve; });
   let finished = false;
@@ -39,27 +47,41 @@ export function createLoopOrchestrator({ db, runId, pageScope, execute, probe, r
   // 队列只管理当前轮的状态；实际的阶段断点保存在 runs 表中。
   const store = {
     enqueue: async () => {
-      const result = db.prepare("INSERT INTO loop_jobs(id,status,due,page_scope) VALUES (?, 'ready', ?, ?) ON CONFLICT(id) DO UPDATE SET status='ready',due=excluded.due,last_error=NULL,page_scope=excluded.page_scope WHERE loop_jobs.status NOT IN ('running','cooldown')").run(runId, now(), pageScope);
+      const retry = pendingExporterLookup(getRun());
+      const result = db.prepare(`INSERT INTO loop_jobs(id,status,due,page_scope,owner_pid) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET status=excluded.status,due=excluded.due,last_error=NULL,page_scope=excluded.page_scope,owner_pid=excluded.owner_pid
+        WHERE loop_jobs.status NOT IN ('running','cooldown','exporter_wait')`)
+        .run(runId, retry ? 'exporter_wait' : 'ready', retry?.nextAt ?? now(), pageScope, process.pid);
       if (!result.changes) throw new Error('队列任务正在执行或冷却');
     },
     claimReady: async () => {
-      const result = db.prepare("UPDATE loop_jobs SET status='running',due=NULL,owner_pid=? WHERE id=? AND status='ready' AND due<=?").run(process.pid, runId, now());
+      const result = db.prepare(`UPDATE loop_jobs SET status='running',due=NULL,owner_pid=? WHERE id=? AND due<=?
+        AND (status='ready' OR (status='exporter_wait' AND owner_pid=?))`).run(process.pid, runId, now(), process.pid);
       return result.changes ? { id: runId } : null;
     },
     complete: async () => { db.prepare("UPDATE loop_jobs SET status='done',due=NULL WHERE id=?").run(runId); finishOnce('completed'); },
-    nextDue: async () => (db.prepare("SELECT due FROM loop_jobs WHERE id=? AND status='ready'").get(runId) as { due: number } | undefined)?.due ?? null,
+    nextDue: async () => (db.prepare("SELECT due FROM loop_jobs WHERE id=? AND (status='ready' OR (status='exporter_wait' AND owner_pid=?))").get(runId, process.pid) as { due: number } | undefined)?.due ?? null,
     fail: async (_, error) => {
       const row = getRun();
-      const failure = db.prepare("SELECT * FROM failure_jobs WHERE run_id=? AND stage=? AND status!='resolved' ORDER BY updated_at DESC LIMIT 1").get(runId, row?.stage);
+      const failure = getFailure(row?.stage);
       const circuit = readCircuit();
-      if (['search', 'followers-export', 'qualify', 'follow'].includes(row?.stage) && (failure?.kind === 'rate_limit' || circuit?.state === 'open')) {
+      if (failure?.kind === 'page_logo' || (['search', 'followers-export', 'qualify', 'follow'].includes(row?.stage) && (failure?.kind === 'rate_limit' || circuit?.state === 'open'))) {
         if (row.stage === 'follow' && await hasUncertain(row)) {
           db.prepare("UPDATE loop_jobs SET status='manual',last_error=? WHERE id=?").run('关注结果不明，需核实', runId);
           finishOnce('manual'); return;
         }
         db.prepare("UPDATE loop_jobs SET status='cooldown',last_error=? WHERE id=?").run('X 限流', runId);
         await cooldown.limited();
-        onLog(`X ${row.stage === 'follow' ? '关注' : row.stage === 'followers-export' ? '粉丝导出' : row.stage === 'qualify' ? '主页读取' : '帖子读取'}受限：15 分钟后进入半开探测。`);
+        onLog(failure?.kind === 'page_logo'
+          ? 'X 页面加载超时，只显示 X Logo。冷却 15 分钟后进入半开探测。'
+          : `X ${row.stage === 'follow' ? '关注' : row.stage === 'followers-export' ? '粉丝导出' : row.stage === 'qualify' ? '主页读取' : '帖子读取'}受限：15 分钟后进入半开探测。`);
+        return;
+      }
+      const retry = failure?.kind === 'exporter' && pendingExporterLookup(row);
+      if (retry) {
+        db.prepare("UPDATE loop_jobs SET status='exporter_wait',due=?,last_error=? WHERE id=?")
+          .run(retry.nextAt, 'exporter24 等待重试', runId);
+        onLog(`exporter24 等待第 ${retry.attempts} 次重试，${new Date(retry.nextAt!).toLocaleString('zh-CN', { hour12: false })} 继续查询 @${retry.username}。`);
         return;
       }
       if (row?.stage === 'evaluate' && failure?.kind === 'transient' && failure.status === 'pending') {
@@ -74,7 +96,7 @@ export function createLoopOrchestrator({ db, runId, pageScope, execute, probe, r
     const row = getRun();
     if (row?.status === 'completed') return;
     if (row?.stage === 'export' && row.status !== 'running') {
-      if (!resumeCommentExport) throw new Error('导出结果需人工核实');
+      if (!resumeCommentExport && getFailure('export')?.kind !== 'page_logo') throw new Error('导出结果需人工核实');
       const circuit = readCircuit();
       if (circuit && circuit.state !== 'closed') throw new Error('X 页面熔断中，等待恢复检查后再继续评论导出');
     }
@@ -139,6 +161,15 @@ export function createLoopOrchestrator({ db, runId, pageScope, execute, probe, r
       const job = getJob();
       const current = getRun();
       const circuit = readCircuit();
+      if (job?.status === 'exporter_wait') {
+        if (alive(job.owner_pid) || !db.prepare("UPDATE loop_jobs SET owner_pid=? WHERE id=? AND status='exporter_wait' AND owner_pid IS ?")
+          .run(process.pid, runId, job.owner_pid).changes) {
+          finishOnce('manual');
+          return done;
+        }
+        queue.wake();
+        return done;
+      }
       if (job?.status === 'manual' && current?.stage === 'follow' && circuit?.state === 'open') {
         if (await hasUncertain(current)) { finishOnce('manual'); return done; }
         db.prepare("UPDATE loop_jobs SET status='cooldown',owner_pid=NULL,last_error=? WHERE id=? AND status='manual'").run('X 限流', runId);
@@ -172,7 +203,8 @@ export function createLoopOrchestrator({ db, runId, pageScope, execute, probe, r
       }
       if (job?.status === 'running') {
         const row = getRun();
-        if (alive(job.owner_pid) || alive(row?.pid) || !row || !['search', 'filter', 'qualify', 'evaluate'].includes(row.stage)) { finishOnce('manual'); return done; }
+        if (alive(job.owner_pid) || alive(row?.pid) || !row || (!['search', 'filter', 'qualify', 'evaluate'].includes(row.stage) &&
+            !(row.stage === 'export' && getFailure('export')?.kind === 'page_logo'))) { finishOnce('manual'); return done; }
         const claimed = db.prepare("UPDATE loop_jobs SET status='manual',owner_pid=NULL WHERE id=? AND status='running' AND owner_pid IS ?").run(runId, job.owner_pid);
         if (!claimed.changes) { finishOnce('manual'); return done; }
         onLog('发现中断的只读阶段，将从持久化断点恢复。');
@@ -182,7 +214,7 @@ export function createLoopOrchestrator({ db, runId, pageScope, execute, probe, r
     },
     /** 停止本进程的队列并释放其持有的冷却任务。 */
     close() {
-      db.prepare("UPDATE loop_jobs SET owner_pid=NULL WHERE id=? AND owner_pid=? AND status='cooldown'").run(runId, process.pid);
+      db.prepare("UPDATE loop_jobs SET owner_pid=NULL WHERE id=? AND owner_pid=? AND status IN ('cooldown','exporter_wait')").run(runId, process.pid);
       finishOnce('stopped');
     },
   };

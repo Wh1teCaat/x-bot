@@ -6,16 +6,21 @@ import type { FollowEvent } from './activity-stream.ts';
 export function queueInboundFollow(event: FollowEvent, path = '.data/following.sqlite') {
   const store = new FollowStore(path);
   try {
-    const outcome = store.recordInboundFollow(event.eventId, event.accountId, event.followerId, event.occurredAt);
-    const status = store.status(event.accountId, event.followerId);
-    if (!status && event.accountId !== event.followerId) {
+    const { accountId, followerId, verifiedRelationship } = event;
+    if (verifiedRelationship === 'mutual') store.recordVerifiedFollowerStatus(accountId, followerId, 'following');
+    if (verifiedRelationship === 'pending') store.recordVerifiedFollowerStatus(accountId, followerId, 'pending');
+    const recorded = store.recordInboundFollow(event.eventId, accountId, followerId, event.occurredAt);
+    const status = store.status(accountId, followerId);
+    const confirmedMutual = verifiedRelationship ? verifiedRelationship === 'mutual' : status === 'following';
+    const outcome = verifiedRelationship === 'inbound_only' && recorded !== '重复事件' ? '已核验为单向关注' : recorded;
+    if (!status && accountId !== followerId) {
       const box = new FollowOutbox(path);
       let queued = false;
-      try { queued = box.enqueue(event.accountId, [{ id: event.followerId, username: event.followerUsername || event.followerId, source: 'inbound-follow' }]) > 0; }
+      try { queued = box.enqueue(accountId, [{ id: followerId, username: event.followerUsername || followerId, source: 'inbound-follow' }]) > 0; }
       finally { box.close(); }
-      return { outcome, status, queued };
+      return { outcome, status, queued, confirmedMutual };
     }
-    return { outcome, status, queued: false };
+    return { outcome, status, queued: false, confirmedMutual };
   } finally { store.close(); }
 }
 

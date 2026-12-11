@@ -8,7 +8,7 @@ import { acquireExporterLock } from './exporter-lock.ts';
 import { downloadExtension } from './download-extension.ts';
 import { COMMENTCRATE_EXTENSION_ID, findExtensionPackage } from './extension-packages.ts';
 import { EXPORTER24_EXTENSION_ID } from './exporter24.ts';
-import { ensureCommentCratePermission } from './commentcrate-permission.ts';
+import { CommentCratePermissionRequired, ensureCommentCratePermission } from './commentcrate-permission.ts';
 import { pageAction } from './action-delay.ts';
 import { allSlotsAuthorized, markSlotAuthorized, slotAuthorizationReady } from './slot-authorization.ts';
 
@@ -53,7 +53,7 @@ try {
         try {
           try { await open(true); }
           catch (error) {
-            if (!/CommentCrate 缺少 X 站点权限/.test(String(error?.message || error)) || stopping) throw error;
+            if (!(error instanceof CommentCratePermissionRequired) || stopping) throw error;
             await context?.close(); context = undefined;
             console.log(`请授权浏览器空位 ${release.slot}；授权完成后窗口将自动关闭。`);
             await open(false);

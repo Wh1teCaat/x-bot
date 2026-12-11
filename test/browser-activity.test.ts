@@ -94,7 +94,7 @@ test('API DM uses the same per-account outbox and preserves ambiguous sends acro
   let outbox = createBrowserDmOutbox('1', 'owner', signal, () => null, root, async (...args) => {
     calls.push(args);
     if (args[2] === 'ambiguous') throw new Error('network lost');
-  });
+  }, () => assert.fail('ambiguous API sends must not trigger browser fallback'));
   try {
     await assert.rejects(outbox.send('3', '2', 'hello'), /账号/);
     await outbox.send('1', '2', 'hello');
@@ -162,6 +162,29 @@ test('production browser outbox sends through its bound chat and isolates the ac
     assert.equal(submitted, false);
     outbox.bind(undefined);
     await assert.rejects(outbox.send('1', '2', 'offline'), /尚未就绪/);
+
+    const rejected = Promise.withResolvers<void>();
+    const apiCalls: string[] = [];
+    const hybrid = createBrowserDmOutbox('1', 'owner', controller.signal, () => null, root, async (_account, _peer, text) => {
+      apiCalls.push(text);
+      throw Object.assign(new Error('credits depleted'), { status: 402 });
+    }, () => rejected.resolve());
+    const sending = hybrid.send('1', '2', 'fallback');
+    try {
+      await rejected.promise;
+      await chat.goto('https://x.com/i/chat/1-2');
+      await withChatPageLock('1', async () => hybrid.bind({ chat, notifications }), root);
+      await sending;
+      assert.deepEqual(apiCalls, ['fallback']);
+      assert.equal(await chat.getByTestId('message-text-out').innerText(), 'fallback');
+      const db = new DatabaseSync(join(root, 'dm-outbox.sqlite'), { readOnly: true });
+      try { assert.deepEqual(db.prepare('SELECT state FROM browser_dm_outbox ORDER BY rowid').all().map(row => row.state), ['sent', 'failed', 'sent']); }
+      finally { db.close(); }
+    } finally {
+      controller.abort();
+      await sending.catch(() => {});
+      hybrid.close();
+    }
   } finally { controller.abort(); outbox.close(); await browser.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -175,6 +198,8 @@ test('uses a WebSocket event to read the matching message after unlocking X Chat
   try {
     const context = await browser.newContext();
     const chatPage = Promise.withResolvers<Page>();
+    const notificationsPage = Promise.withResolvers<Page>();
+    const notificationsRecovered = Promise.withResolvers<void>();
     const connected = Promise.withResolvers<void>();
     const follow = Promise.withResolvers<string>();
     const body = Promise.withResolvers<string>();
@@ -223,6 +248,7 @@ test('uses a WebSocket event to read the matching message after unlocking X Chat
         }
         return '2468';
       }, onConnection: ready => { if (ready) connected.resolve(); }, onFollow: event => follow.resolve(event.followerId),
+      onPagesReady: pages => notificationsPage.resolve(pages.notifications), onNotificationRecovery: notificationsRecovered.resolve,
       onChat: event => { detected.push(event.messageId); }, onChatText: (_event, text) => body.resolve(text) });
     const page = await Promise.race([chatPage.promise, expired]);
     await page.getByTestId('AppTabBar_Profile_Link').waitFor({ timeout: 5_000 });
@@ -235,6 +261,12 @@ test('uses a WebSocket event to read the matching message after unlocking X Chat
     socket.emit('framereceived', { payload: frame(now) });
     assert.deepEqual(await Promise.race([Promise.all([follow.promise, body.promise]), expired]), ['2', 'Verified fixture text']);
     assert.deepEqual(detected, [messageId]);
+    clockOffset += 121_000;
+    const notifications = await notificationsPage.promise;
+    await notifications.evaluate(async () => {
+      await fetch('/i/api/graphql/fixture/NotificationsTimeline?variables=' + encodeURIComponent(JSON.stringify({ timeline_type: 'All' })));
+    });
+    await Promise.race([notificationsRecovered.promise, expired]);
   } finally {
     clearTimeout(timeout);
     controller.abort();
@@ -269,7 +301,7 @@ test('runs follow welcome and WS reply through the chat composer while the main 
   const ready = Promise.withResolvers<{ main: Page; chat: Page; notifications: Page }>();
   const welcomed = Promise.withResolvers<void>();
   const ended = new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('Fixture timed out')), { once: true }));
-  const output = ['hello, nice to meet you!', '收到 👩‍💻, thanks for your reply!'];
+  const output = ['hello, thanks for following and please reach us on WhatsApp at +852 5712 7467.', '收到 👩‍💻, thanks for your reply!'];
   const prompts: string[] = [], sent: string[] = [], navigations: string[] = [];
     let testRun: Promise<boolean> | undefined;
   try {

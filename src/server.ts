@@ -13,8 +13,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseCookieImportPayload, writeCookieFile } from "../scripts/browser/cookie-import.ts";
-import { createBitBrowserAccountWindow, parseBitWindowCredentials, parseLoginTestInput, testBitBrowserLogin } from "../scripts/browser/bitbrowser-login-test.ts";
+import { accountIdFromCookie, parseCookieImportPayload, writeCookieFile } from "../scripts/browser/cookie-import.ts";
 import { rankUsers } from "./user-ranking.ts";
 import { followFirstArabFollower } from "./arab-follow.ts";
 import { FollowStore, syncFollowing } from "./follow-store.ts";
@@ -24,7 +23,7 @@ import { readConsole } from "./console-data.ts";
 import { AccountStore } from "./account-store.ts";
 import { XApiCircuit, rateLimitDelay } from './x-api-circuit.ts';
 import { isUserSearchQuery } from './user-search-query.ts';
-import { bitBrowserStatus, BitWindowInUseError, deleteBitAccountWindows } from '../scripts/browser/bitbrowser-binding.ts';
+import { BitWindowInUseError, deleteBitAccountWindows } from '../scripts/browser/bitbrowser-binding.ts';
 
 const port = Number(process.env.PORT || 3000);
 if (!Number.isInteger(port) || port < 1 || port > 65535)
@@ -33,12 +32,11 @@ if (!Number.isInteger(port) || port < 1 || port > 65535)
 const origin = `http://127.0.0.1:${port}`;
 const authorizationScope = "users.read follows.read follows.write tweet.read tweet.write media.write dm.read dm.write offline.access";
 const redirectUri = process.env.X_REDIRECT_URI || `${origin}/oauth/callback`;
-if (redirectUri !== `${origin}/oauth/callback`)
-  throw new Error(`X_REDIRECT_URI must be ${origin}/oauth/callback`);
-
-const clientId = process.env.X_CLIENT_ID;
+const clientId = process.env.X_CLIENT_ID?.trim();
 const clientSecret = process.env.X_CLIENT_SECRET;
-if (!clientId) throw new Error("Set X_CLIENT_ID in .env");
+const oauthConfigError = !clientId || clientId === 'your_client_id'
+  ? '使用 OAuth 前，请在 .env 配置 X_CLIENT_ID。'
+  : redirectUri !== `${origin}/oauth/callback` ? `X_REDIRECT_URI 必须为 ${origin}/oauth/callback` : null;
 
 // filtered stream 只接受 OAuth 2.0 Application-Only；用账号的 User Context token 会被 X 拒绝（403）。
 // 未单独配置时复用 Activity 的 app-only token；两者都没有时由调用方回退 REST 轮询。
@@ -84,12 +82,13 @@ function accountFromRecord(record: {
   uuid: string | null;
   name: string | null;
   username: string;
+  authenticated: boolean;
   accessToken: string | null;
   refreshToken: string | null;
   expiresAt: number | null;
   scope: string | null;
 }): Account | undefined {
-  if (!record.uuid || !record.accessToken) return undefined;
+  if (!record.uuid || !record.authenticated || !record.accessToken) return undefined;
   return {
     user: { id: record.uuid, name: record.name ?? record.username, username: record.username },
     accessToken: record.accessToken,
@@ -359,6 +358,7 @@ async function xRequest(path: string, init: RequestInit = {}, accountId?: string
 
 /** 根据应用类型请求 OAuth 令牌并校验结果。 */
 async function tokenRequest(params: URLSearchParams, accountId?: string): Promise<Token> {
+  if (!clientId || clientId === "your_client_id") throw new HttpError(503, "请在 .env 配置 X_CLIENT_ID。");
   const requestHeaders: Record<string, string> = {
     "Content-Type": "application/x-www-form-urlencoded",
   };
@@ -447,12 +447,13 @@ const page = readFileSync(new URL("./index.html", import.meta.url), "utf8");
 const consolePage = readFileSync(new URL("./console.html", import.meta.url), "utf8");
 const consoleLoops = new Map<string, ReturnType<typeof spawn> | null>();
 const deletingAccounts = new Set<string>();
-async function launchConsoleLoop(id: string, target = "", copyProfile = false) {
+async function launchConsoleLoop(id: string, target = "") {
   const account = accountStore.getByUuid(id);
   if (account?.invalid) throw new AccountSuspendedError();
-  if (!account?.authenticated) throw new HttpError(404, "未找到已授权账号");
+  if (!account) throw new HttpError(404, "未找到账号");
   if (consoleLoops.has(id) || readConsole(dataDir, [account]).accounts.some(a => a.status === "running"))
     throw new HttpError(409, "该账号已有任务运行，请勿重复启动");
+  if (!hasAccountCookie(id)) throw new HttpError(409, "请先在账号设置导入 Cookie");
   consoleLoops.set(id, null);
   let fd: number | undefined;
   try {
@@ -460,7 +461,7 @@ async function launchConsoleLoop(id: string, target = "", copyProfile = false) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     fd = openSync(join(dir, id + ".log"), "a", 0o600);
     const child = spawn(process.execPath, ["scripts/loop/flow.ts", id, "--yes",
-      ...(target ? ["--target", target] : []), ...(copyProfile ? ["--clone"] : [])],
+      ...(target ? ["--target", target] : [])],
       { cwd: process.cwd(), detached: true, stdio: ["ignore", fd, fd] });
     consoleLoops.set(id, child);
     child.once("exit", () => { if (consoleLoops.get(id) === child) consoleLoops.delete(id); });
@@ -493,26 +494,32 @@ async function stopConsoleLoop(id: string): Promise<number> {
   if (!pids.size) return 0;
   const roots = processSnapshot().filter(row => pids.has(row.pid) &&
     new RegExp('(?:^|[/\\s])scripts/loop/flow\\.ts\\s+' + id + '(?:\\s|$)').test(row.command));
-  await Promise.all(roots.map(row => stopProcessTree(row.pid)));
+  await Promise.all(roots.map(row => stopProcessTree(row.pid, true, { rootGraceMs: 50_000 })));
   return roots.length;
 }
 
-function authorizedByUsername(username: string) {
-  const account = accountStore.getAuthorizedByUsername(username);
-  if (!account?.uuid) throw new HttpError(404, '未找到已授权账号');
+function registeredByUsername(username: string) {
+  const account = accountStore.getRegisteredByUsername(username);
+  if (!account?.uuid) throw new HttpError(404, '未找到账号');
   return { ...account, uuid: account.uuid };
 }
 
-function cookieAccountStatus(record: { uuid: string; name: string | null; username: string; scope: string | null; expiresAt: number | null; chromeReady: boolean; invalid: boolean }) {
+function hasAccountCookie(id: string) {
+  if (process.env.X_COOKIE_FILE) return existsSync(process.env.X_COOKIE_FILE);
+  return ['json', 'txt'].some(ext => existsSync(join(dataDir, 'cookies', `${id}.${ext}`)));
+}
+
+function cookieAccountStatus(record: { uuid: string; name: string | null; username: string; scope: string | null; expiresAt: number | null; chromeReady: boolean; invalid: boolean; authenticated: boolean }) {
   return {
-    user: { id: record.uuid, name: record.name ?? record.username, username: record.username },
+    user: { id: record.uuid, name: record.name || record.username || record.uuid, username: record.username },
+    authorized: record.authenticated,
     scope: record.scope,
     expiresAt: record.expiresAt,
     chromeReady: record.chromeReady && !record.invalid,
     invalid: record.invalid,
     hasXChatPin: accountStore.hasXChatPin(record.uuid),
     xchatPinBlocked: accountStore.isXChatPinBlocked(record.uuid),
-    hasCookie: ['json', 'txt'].some(ext => existsSync(join(dataDir, 'cookies', `${record.uuid}.${ext}`))),
+    hasCookie: hasAccountCookie(record.uuid),
   };
 }
 let autoRunProcess: ReturnType<typeof spawn> | null = null;
@@ -544,7 +551,6 @@ async function sendFollow(accountId: string, targetId: string, accessToken: stri
   return result;
 }
 
-let loginTestRunning = false;
 const server = createServer(async (req, res) => {
   headers(res);
 
@@ -583,6 +589,7 @@ const server = createServer(async (req, res) => {
       if (req.headers.origin !== origin)
         throw new HttpError(403, "Invalid origin");
 
+      if (oauthConfigError) throw new HttpError(503, oauthConfigError);
       for (const [state, item] of pending)
         if (item.expires < Date.now()) pending.delete(state);
       if (pending.size >= 100)
@@ -745,45 +752,9 @@ const server = createServer(async (req, res) => {
       if (req.headers['x-local-request'] !== '1' || (req.headers.origin && req.headers.origin !== origin) || (!usernameMatch && req.headers.origin !== origin)) throw new HttpError(403, 'Invalid local request');
       const { pin } = await readJsonBody(req);
       if (pin !== null && (typeof pin !== 'string' || !/^\d{4}$/.test(pin))) throw new HttpError(400, 'PIN 必须是四位数字');
-      const id = pinMatch ? pinMatch[1] : authorizedByUsername(usernameMatch![1]).uuid;
-      if (!accountStore.setXChatPin(id, pin)) throw new HttpError(404, '未找到已授权账号');
+      const id = pinMatch ? pinMatch[1] : registeredByUsername(usernameMatch![1]).uuid;
+      if (!accountStore.setXChatPin(id, pin)) throw new HttpError(404, '未找到账号');
       json(res, 200, { hasXChatPin: pin !== null });
-      return;
-    }
-
-    if (req.method === "POST" && ["/api/browser/login-test", "/api/browser/create-window"].includes(url.pathname)) {
-      if (req.headers["x-local-request"] !== "1" || (req.headers.origin && req.headers.origin !== origin))
-        throw new HttpError(403, "Invalid local request");
-      if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) throw new HttpError(415, "请提交 JSON 请求");
-      const body = await readJsonBody(req, 16_384);
-      const apiUrl = process.env.BITBROWSER_API_URL || "http://127.0.0.1:54345";
-      if (url.pathname === "/api/browser/create-window") {
-        let credentials;
-        try { credentials = parseBitWindowCredentials(body?.credentials); }
-        catch (error) { throw new HttpError(400, error instanceof Error ? error.message : "账号凭据格式无效"); }
-        let window;
-        try { window = await createBitBrowserAccountWindow(credentials, apiUrl); }
-        catch { throw new HttpError(503, "未能确认窗口创建成功，请检查比特浏览器本地 API 和窗口列表。"); }
-        const message = window.verified ? "窗口已创建，三项凭据已核对。" : "窗口已创建，暂时无法核对三项凭据。";
-        json(res, 201, { ...window, message });
-        return;
-      }
-      if (loginTestRunning) throw new HttpError(409, "已有登录测试在进行");
-      let credentials;
-      try { credentials = parseLoginTestInput(body?.credentials); }
-      catch (error) { throw new HttpError(400, error instanceof Error ? error.message : "登录测试格式无效"); }
-      loginTestRunning = true;
-      const controller = new AbortController();
-      const cancel = () => controller.abort();
-      res.once("close", cancel);
-      try {
-        if (res.destroyed) cancel();
-        const result = await testBitBrowserLogin(credentials, apiUrl, controller.signal);
-        if (!res.destroyed) json(res, result.status === "browser_unavailable" ? 503 : 200, result);
-      } finally {
-        res.off("close", cancel);
-        loginTestRunning = false;
-      }
       return;
     }
 
@@ -796,19 +767,23 @@ const server = createServer(async (req, res) => {
       catch (error) { throw new HttpError(400, error instanceof Error ? error.message : "cookie 导入格式无效"); }
       const results = [];
       for (const entry of entries) {
-        const account = entry.accountId
-          ? accountStore.getByUuid(entry.accountId)
-          : accountStore.getByUsername(entry.username!);
-        if (!account?.uuid || !account.authenticated) {
-          results.push({ accountId: entry.accountId, username: entry.username, ok: false, error: "未找到已授权账号，请先完成 X 授权" });
-          continue;
-        }
         try {
-          const written = writeCookieFile(dataDir, account.uuid, entry.cookie);
-          accountStore.upsert({ uuid: account.uuid, username: account.username, chromeReady: false });
-          results.push({ accountId: account.uuid, username: account.username, ok: true, cookies: written.count });
+          const cookieId = accountIdFromCookie(entry.cookie);
+          const named = entry.username ? accountStore.getRegisteredByUsername(entry.username) : undefined;
+          const id = entry.accountId || cookieId || named?.uuid;
+          if (!id) throw new Error("请提供账号 ID，或导入含 twid 的 Cookie");
+          if (named && named.uuid !== id && !entry.accountId) throw new Error("用户名与 Cookie 中的账号 ID 不一致");
+          const account = accountStore.getByUuid(id);
+          if (account?.invalid) throw new AccountSuspendedError();
+          const username = account?.username || entry.username || "";
+          if (!username && !cookieId) throw new Error("请提供 X 用户名，或导入含 twid 的 Cookie");
+          const written = writeCookieFile(dataDir, id, entry.cookie);
+          if (!account) accountStore.upsert({ uuid: id, username });
+          else if (username) accountStore.setBrowserUsername(id, username);
+          accountStore.setBrowserReady(id, false);
+          results.push({ accountId: id, username, ok: true, cookies: written.count });
         } catch (error) {
-          results.push({ accountId: account.uuid, username: account.username, ok: false, error: error instanceof Error ? error.message : String(error) });
+          results.push({ accountId: entry.accountId, username: entry.username, ok: false, error: error instanceof Error ? error.message : String(error) });
         }
       }
       json(res, 200, { imported: results.filter((item) => item.ok).length, failed: results.filter((item) => !item.ok).length, results });
@@ -820,7 +795,7 @@ const server = createServer(async (req, res) => {
         throw new HttpError(403, "Invalid local request");
       const body = await readJsonBody(req);
       if (body.confirm !== true) throw new HttpError(400, "请确认启动所有账号");
-      const results = await startAllConsoleLoops(accountStore.list(), id => launchConsoleLoop(id, "", body.copyProfile === true));
+      const results = await startAllConsoleLoops(accountStore.list(), id => launchConsoleLoop(id));
       const count = (status: string) => results.filter(item => item.status === status).length;
       json(res, 202, { results, message: `已启动 ${count("started")} 个，跳过 ${count("skipped")} 个，失败 ${count("failed")} 个` });
       return;
@@ -864,12 +839,12 @@ const server = createServer(async (req, res) => {
       const id = startLoopMatch[1];
       const account = accountStore.getByUuid(id);
       if (account?.invalid) throw new AccountSuspendedError();
-      if (!account?.authenticated) throw new HttpError(404, "未找到已授权账号");
+      if (!account) throw new HttpError(404, "未找到账号");
       const body = await readJsonBody(req);
       const target = typeof body.target === "string" ? body.target.trim().replace(/^@/, "") : "";
       if (target && !/^[A-Za-z0-9_]{1,15}$/.test(target)) throw new HttpError(400, "目标用户名无效");
       if (body.confirm !== true) throw new HttpError(400, "请确认启动长 loop");
-      json(res, 202, await launchConsoleLoop(id, target, body.copyProfile === true));
+      json(res, 202, await launchConsoleLoop(id, target));
       return;
     }
 
@@ -944,8 +919,9 @@ const server = createServer(async (req, res) => {
       if (req.headers.origin !== origin || req.headers["x-local-request"] !== "1")
         throw new HttpError(403, "Invalid local request");
       const account = await usableAccount(dmMatch[1]);
-      if (!account.scope?.split(/\s+/).includes("dm.write"))
-        throw new HttpError(403, "账号缺少私信权限，请重新授权并授予 dm.write 权限。");
+      if (!account.scope?.split(/\s+/).includes("dm.write")) {
+        throw Object.assign(new HttpError(403, "账号缺少私信权限，请重新授权并授予 dm.write 权限。"), { code: 'dm_api_unavailable' });
+      }
       const { recipient_id, text } = await readJsonBody(req);
       if (typeof recipient_id !== "string" || !/^\d{1,19}$/.test(recipient_id))
         throw new HttpError(400, "recipient_id 必须是数字 ID。");
@@ -981,9 +957,8 @@ const server = createServer(async (req, res) => {
       throw new HttpError(403, "Missing local request header");
 
     if (usernameMatch?.[2] === 'browser-status') {
-      const account = authorizedByUsername(usernameMatch[1]);
-      const browser = await bitBrowserStatus(account.uuid, dataDir).catch(() => ({ windowStatus: 'unavailable', browserReady: false }));
-      json(res, 200, { ...cookieAccountStatus(account), ...browser, browserReady: browser.browserReady && !account.invalid });
+      const account = registeredByUsername(usernameMatch[1]);
+      json(res, 200, { ...cookieAccountStatus(account), browserReady: account.chromeReady && !account.invalid });
       return;
     }
 
@@ -993,7 +968,7 @@ const server = createServer(async (req, res) => {
       if (id && (!/^\d{1,19}$/.test(id) || !accounts.some(a => a.uuid === id))) throw new HttpError(404, '未找到账号');
       const before = url.searchParams.get('before');
       if (before !== null && (!/^\d{1,15}$/.test(before) || Number(before) < 1)) throw new HttpError(400, '日志分页参数无效');
-      json(res, 200, readConsole(dataDir, accounts, { accountId: id, before: before ? Number(before) : undefined }));
+      json(res, 200, readConsole(dataDir, accounts, { hasCookie: hasAccountCookie, accountId: id, before: before ? Number(before) : undefined }));
       return;
     }
 
@@ -1013,7 +988,7 @@ const server = createServer(async (req, res) => {
     }
 
     if (url.pathname === "/api/cookies") {
-      const accounts = accountStore.list().flatMap(record => record.uuid && record.authenticated ? [cookieAccountStatus({ ...record, uuid: record.uuid })] : []);
+      const accounts = accountStore.list().flatMap(record => record.uuid ? [cookieAccountStatus({ ...record, uuid: record.uuid })] : []);
       json(res, 200, { accounts });
       return;
     }
@@ -1267,6 +1242,7 @@ const server = createServer(async (req, res) => {
     const params = new URLSearchParams({ max_results: maxResults });
     const pagination = url.searchParams.get("pagination_token");
     if (pagination) params.set("pagination_token", pagination);
+    if (url.searchParams.get("user.fields") === "connection_status") params.set("user.fields", "connection_status");
 
     const result = await xRequest(`/2/users/${match[3]}/followers?${params}`, {
       headers: { Authorization: `Bearer ${account.accessToken}` },

@@ -1,13 +1,22 @@
 /** 保存按授权账号隔离的关注状态和同步记录。 */
 import { DatabaseSync } from "node:sqlite";
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { followerBaselineColumnType } from './account-store.ts';
+
+export type FollowerRelationship = 'mutual' | 'inbound_only' | 'pending' | 'unknown';
+const followerRelationshipColumn = "relationship TEXT NOT NULL DEFAULT 'unknown' CHECK(relationship IN ('mutual', 'inbound_only', 'pending', 'unknown'))";
 
 /** 保存关注状态并防止同一账号重复预留目标。 */
 export class FollowStore {
   private db: DatabaseSync;
+  private accountsPath: string;
+  private snapshotSchemaReady = false;
 
   /** 打开数据库并初始化关注与同步表。 */
   constructor(path: string) {
     this.db = new DatabaseSync(path);
+    this.accountsPath = join(dirname(resolve(path)), 'accounts.sqlite');
     this.db.exec(`PRAGMA busy_timeout=5000;
     CREATE TABLE IF NOT EXISTS follows (
       account_id TEXT NOT NULL, target_id TEXT NOT NULL,
@@ -16,6 +25,10 @@ export class FollowStore {
     );
     CREATE TABLE IF NOT EXISTS follow_sync (
       account_id TEXT PRIMARY KEY, synced_at TEXT NOT NULL, user_count INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS follower_snapshot (
+      account_id TEXT NOT NULL, follower_id TEXT NOT NULL, ${followerRelationshipColumn},
+      PRIMARY KEY(account_id, follower_id)
     );
     CREATE TABLE IF NOT EXISTS inbound_follows (
       event_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, target_id TEXT NOT NULL,
@@ -75,6 +88,14 @@ export class FollowStore {
       .run(accountId, targetId, status, new Date().toISOString());
   }
 
+  /** 粉丝快照核验可以确认已经关注，也可以补记未知的待批准请求。 */
+  recordVerifiedFollowerStatus(accountId: string, targetId: string, status: 'following' | 'pending') {
+    this.db.prepare(`INSERT INTO follows VALUES (?, ?, ?, ?)
+      ON CONFLICT(account_id, target_id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at
+      WHERE excluded.status='following' AND follows.status<>'following'`)
+      .run(accountId, targetId, status, new Date().toISOString());
+  }
+
   /** 在事务中替换已关注列表，同时保留待批准和未确认记录。 */
   replaceFollowing(accountId: string, ids: Set<string>) {
     const now = new Date().toISOString();
@@ -92,6 +113,73 @@ export class FollowStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /** 在粉丝对账时迁移旧快照，普通关注操作无需改表。 */
+  private ensureFollowerSnapshotSchema() {
+    if (this.snapshotSchemaReady) return;
+    if (!existsSync(this.accountsPath)) throw new Error('找不到账号数据库，无法同步粉丝基线。');
+    this.db.prepare('ATTACH DATABASE ? AS baseline_accounts').run(this.accountsPath);
+    try {
+      // 跨文件提交通过回滚日志保证崩溃恢复时的一致性。
+      const files = this.db.prepare('PRAGMA database_list').all();
+      for (const name of ['main', 'baseline_accounts']) {
+        const journal = this.db.prepare(`PRAGMA ${name}.journal_mode`).get()?.journal_mode;
+        const synchronous = this.db.prepare(`PRAGMA ${name}.synchronous`).get()?.synchronous;
+        if (!files.some(file => file.name === name && file.file) || !['delete', 'truncate', 'persist'].includes(String(journal)) || !Number(synchronous)) {
+          throw new Error('粉丝基线的跨库事务需要使用磁盘数据库和持久回滚日志。');
+        }
+      }
+      const relationship = this.db.prepare("SELECT 1 FROM pragma_table_info('follower_snapshot', 'main') WHERE name='relationship'");
+      const baseline = this.db.prepare("SELECT 1 FROM pragma_table_info('accounts', 'baseline_accounts') WHERE name='follower_baseline_initialized'");
+      const legacy = this.db.prepare("SELECT 1 FROM main.sqlite_master WHERE type='table' AND name=?");
+      if (!relationship.get() || !baseline.get() || legacy.get('follower_snapshot_relationships') || legacy.get('follower_sync')) {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          if (!relationship.get()) this.db.exec(`ALTER TABLE main.follower_snapshot ADD COLUMN ${followerRelationshipColumn}`);
+          if (!baseline.get()) this.db.exec(`ALTER TABLE baseline_accounts.accounts ADD COLUMN follower_baseline_initialized ${followerBaselineColumnType}`);
+          if (legacy.get('follower_snapshot_relationships')) {
+            this.db.exec(`UPDATE main.follower_snapshot AS snapshot SET relationship=legacy.relationship
+              FROM main.follower_snapshot_relationships AS legacy
+              WHERE snapshot.account_id=legacy.account_id AND snapshot.follower_id=legacy.follower_id
+                AND snapshot.relationship='unknown';
+              DROP TABLE main.follower_snapshot_relationships;`);
+          }
+          if (legacy.get('follower_sync')) {
+            this.db.exec(`UPDATE baseline_accounts.accounts SET follower_baseline_initialized=1
+              WHERE uuid IN (SELECT account_id FROM main.follower_sync);
+              DROP TABLE main.follower_sync;`);
+          }
+          this.db.exec('COMMIT');
+        } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+      }
+      this.snapshotSchemaReady = true;
+    } catch (error) {
+      this.db.exec('DETACH DATABASE baseline_accounts');
+      throw error;
+    }
+  }
+
+  /** undefined 表示尚未完成首次粉丝同步，空快照表示账号没有粉丝。 */
+  followerSnapshot(accountId: string): Map<string, FollowerRelationship> | undefined {
+    this.ensureFollowerSnapshotSchema();
+    if (!this.db.prepare('SELECT 1 FROM baseline_accounts.accounts WHERE uuid=? AND follower_baseline_initialized=1').get(accountId)) return;
+    const rows = this.db.prepare('SELECT follower_id, relationship FROM follower_snapshot WHERE account_id=?')
+      .all(accountId) as { follower_id: string; relationship: FollowerRelationship }[];
+    return new Map(rows.map(row => [row.follower_id, row.relationship]));
+  }
+
+  replaceFollowerSnapshot(accountId: string, relationships: ReadonlyMap<string, FollowerRelationship>) {
+    this.ensureFollowerSnapshotSchema();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const updated = this.db.prepare('UPDATE baseline_accounts.accounts SET follower_baseline_initialized=1 WHERE uuid=?').run(accountId);
+      if (!updated.changes) throw new Error('找不到粉丝基线对应的账号。');
+      this.db.prepare('DELETE FROM follower_snapshot WHERE account_id=?').run(accountId);
+      const insert = this.db.prepare('INSERT INTO follower_snapshot (account_id, follower_id, relationship) VALUES (?, ?, ?)');
+      for (const [id, relationship] of relationships) insert.run(accountId, id, relationship);
+      this.db.exec('COMMIT');
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   /** 关闭关注状态数据库。 */

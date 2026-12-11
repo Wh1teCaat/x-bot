@@ -1,7 +1,9 @@
 /** 验证 exporter24 扩展页读取计数、5 星门槛登录及未安装时的回退。 */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import {
+  EXPORTER24_EXTENSION_ID,
   ensureExporter24Auth, exchangeExporter24Token, exporter24Gate, loginExporter24,
   openExporter24, readExporter24Counts, readExporter24User,
 } from '../scripts/browser/exporter24.ts';
@@ -9,6 +11,7 @@ import {
 test('reads the two counts from the exporter24 result card', async () => {
   const events: string[] = [];
   const page = {
+    context: () => new EventEmitter(),
     waitForTimeout: async () => { events.push('wait'); },
     bringToFront: async () => { events.push('focus'); },
     locator: () => ({ first: () => ({ fill: async () => { events.push('fill'); }, press: async () => { events.push('press'); } }) }),
@@ -24,12 +27,9 @@ test('reads the two counts from the exporter24 result card', async () => {
       }),
     }),
   };
-  const oldToken = process.env.X_EXPORT_TOKEN;
-  delete process.env.X_EXPORT_TOKEN;
-  try { assert.deepEqual(await readExporter24Counts(page as any, 'alice'), { followers: 80500, following: 90 }); } finally { if (oldToken !== undefined) process.env.X_EXPORT_TOKEN = oldToken; }
-  assert.deepEqual(events, ['wait', 'focus', 'wait', 'fill', 'wait', 'fill', 'wait', 'press']);
+  assert.deepEqual(await readExporter24Counts(page as any, 'alice'), { followers: 80500, following: 90 });
+  assert.deepEqual(events, ['wait', 'fill', 'wait', 'fill', 'wait', 'press']);
 });
-
 test('returns null when the extension page cannot be opened', async () => {
   const context = {
     newPage: async () => ({
@@ -39,6 +39,23 @@ test('returns null when the extension page cannot be opened', async () => {
     }),
   };
   assert.equal(await openExporter24(context as any), null);
+});
+
+test('preserves the status of an X profile request rejected in exporter24', async () => {
+  const context = new EventEmitter();
+  const press = async () => context.emit('response', {
+    status: () => 429,
+    url: () => 'https://x.com/i/api/graphql/id/UserByScreenName',
+    request: () => ({ serviceWorker: () => ({ url: () => `chrome-extension://${EXPORTER24_EXTENSION_ID}/js/background.js` }) }),
+  });
+  const page = {
+    context: () => context,
+    waitForTimeout: async () => {},
+    locator: () => ({ first: () => ({ fill: async () => {}, press }) }),
+    getByText: () => ({ first: () => ({ waitFor: async () => { throw new Error('result card unavailable'); } }) }),
+  };
+  await assert.rejects(readExporter24Counts(page as any, 'alice'), { status: 429, message: /UserByScreenName/ });
+  assert.equal(context.listenerCount('response'), 0);
 });
 
 test('detects the 5-star review, sign-in and credits gates', () => {
@@ -150,20 +167,14 @@ test('rejects an expired login code', async () => {
   }
 });
 
-test('logs in and retries a blocked count read with the configured token', async () => {
+test('reads public counts without contacting the token endpoint when a token is configured', async () => {
   const originalFetch = globalThis.fetch;
   const originalToken = process.env.X_EXPORT_TOKEN;
-  let body = '🎉 Special Offer! 🎉 Leave us a 5-star review and get unlimited exports for free!';
-  let loggedIn = false;
-  let reloads = 0;
-  const context = {};
+  let exchanges = 0;
   const page = {
-    context: () => context,
+    context: () => new EventEmitter(),
     waitForTimeout: async () => {},
-    bringToFront: async () => {},
-    locator: (selector: string) => selector === 'body'
-      ? { innerText: async () => body }
-      : { first: () => ({ fill: async () => {}, press: async () => {} }) },
+    locator: () => ({ first: () => ({ fill: async () => {}, press: async () => {} }) }),
     getByText: () => ({ first: () => ({ waitFor: async () => {}, innerText: async () => '' }) }),
     getByRole: (_role: string, options: { name: RegExp }) => ({
       first: () => ({
@@ -171,19 +182,15 @@ test('logs in and retries a blocked count read with the configured token', async
         innerText: async () => options.name.source.includes('Followers') ? 'Followers: 1.5K' : '',
       }),
     }),
-    evaluate: async (_fn: any, arg: any) => {
-      if (typeof arg === 'string') return loggedIn ? { name: 'Alice', email: 'alice@example.com', avatar: '', token: 'session' } : null;
-      loggedIn = true;
-    },
-    reload: async () => { reloads++; body = 'Export Follower/Following Profiles'; },
   };
   process.env.X_EXPORT_TOKEN = 'login-code';
-  globalThis.fetch = (async () => new Response(JSON.stringify({ token: 'session', user: { email: 'alice@example.com' } }), {
-    status: 200, headers: { 'Content-Type': 'application/json' },
-  })) as any;
+  globalThis.fetch = async () => {
+    exchanges++;
+    throw new Error('exporter24 login endpoint unavailable');
+  };
   try {
     const counts = await readExporter24Counts(page as any, 'alice');
-    assert.equal(reloads, 1);
+    assert.equal(exchanges, 0);
     assert.deepEqual(counts, { followers: 1500, following: undefined });
   } finally {
     globalThis.fetch = originalFetch;

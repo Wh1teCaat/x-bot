@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { FollowerCheckpoints, FOLLOWER_INTERVAL_MS, readFollowerBatch, selectFollowerHistory, FollowerHistoryError } from '../scripts/browser/follower-batch.ts';
+import { isRetryableExporterError } from '../scripts/browser/exporter-retry.ts';
 import { parseLoopArguments } from '../scripts/loop/loop-arguments.ts';
 
 test('checkpoint isolates accounts and targets and preserves due time and completion', () => {
@@ -71,11 +72,17 @@ test('full page overflow is retained and consumed in the next batch without re-f
     assert.equal(second.done, true);
   } finally { delete (globalThis as any).__followerStore; }
 });
-test('a stopped incomplete export cannot advance the checkpoint', async () => {
+test('a stopped incomplete export can be retried without advancing the checkpoint', async () => {
   const store = fakeStore(80, true);
   store.toggleRun = async () => {};
+  const checkpoint = { taskId: 'saved', offset: 0, due: 0, done: false };
   try {
-    await assert.rejects(readFollowerBatch(fakePage(store), 'alice', { taskId: 'saved', offset: 0, due: 0, done: false }, () => {}, () => {}, { historyLookup: async () => 'saved' }), /未完成本批/);
+    await assert.rejects(readFollowerBatch(fakePage(store), 'alice', checkpoint, () => {}, () => {}, { historyLookup: async () => 'saved' }), (error: Error) => {
+      assert.match(error.message, /未完成本批抓取（累计 80\/200 人）/);
+      assert.equal(isRetryableExporterError(error), true);
+      return true;
+    });
+    assert.equal(checkpoint.offset, 0);
   } finally { delete (globalThis as any).__followerStore; }
 });
 test('page boundary stops before requesting more data once 200 are collected', async () => {

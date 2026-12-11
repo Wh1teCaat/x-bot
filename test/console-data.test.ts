@@ -25,6 +25,7 @@ test('step duration uses transitions and repeated persistence does not reset sta
     assert.equal(result.steps[0].durationMs, 500);
     assert.equal(result.logs[0].elapsedMs, 1000);
     assert.equal(result.accounts[0].status, 'completed');
+    assert.equal(result.accounts[0].light, 'stopped');
     assert.ok(!JSON.stringify(result).includes('never-return-this'));
   } finally { if (!monitor.closed) monitor.close(); f.cleanup(); }
 });
@@ -43,6 +44,23 @@ test('counts distinguish confirmed follows, pending, unique inbound and mutual; 
   } finally { box.close(); store.close(); f.cleanup(); }
 });
 
+test('counts verified follower relationships together with events without counting duplicates', () => {
+  const f = fixture();
+  const path = join(f.dir, 'following.sqlite');
+  const store = new FollowStore(path);
+  const db = new DatabaseSync(path);
+  try {
+    store.record('1', '10', 'following');
+    store.recordInboundFollow('one', '1', '10');
+    store.recordInboundFollow('two', '1', '20');
+    db.exec(`INSERT INTO follower_snapshot (account_id, follower_id, relationship) VALUES
+      ('1', '10', 'mutual'), ('1', '30', 'mutual'), ('1', '40', 'inbound_only'), ('2', '30', 'inbound_only')`);
+    const [alice, bob] = readConsole(f.dir, accounts).accounts;
+    assert.deepEqual([alice.stats.inbound, alice.stats.mutual], [4, 2]);
+    assert.deepEqual([bob.stats.inbound, bob.stats.mutual], [1, 0]);
+  } finally { db.close(); store.close(); f.cleanup(); }
+});
+
 test('dead or stale processes are interrupted and elapsed duration is unknown, not ever-growing', () => {
   const f = fixture(); const monitor = new RuntimeMonitor(join(f.dir, 'runtime.sqlite'), '1', 'loop', () => 1000);
   try {
@@ -50,6 +68,7 @@ test('dead or stale processes are interrupted and elapsed duration is unknown, n
     for (const options of [{ now: 2000, alive: () => false }, { now: 50000, alive: () => true }]) {
       const result = readConsole(f.dir, accounts, { accountId: '1', ...options });
       assert.equal(result.accounts[0].status, 'interrupted');
+      assert.equal(result.accounts[0].light, 'waiting');
       assert.equal(result.steps[0].status, 'interrupted');
       assert.equal(result.steps[0].durationMs, null);
     }
@@ -79,6 +98,7 @@ test('empty installation returns zero counts without creating any databases', ()
   try {
     const result = readConsole(f.dir, accounts);
     assert.equal(result.accounts[0].status, 'idle');
+    assert.equal(result.accounts[0].light, 'idle');
     assert.equal(result.accounts[0].stats.following, 0);
     assert.equal(existsSync(join(f.dir, 'runtime.sqlite')), false);
   } finally { f.cleanup(); }
@@ -136,7 +156,7 @@ test('long-running workers remain visible after many newer completed sessions', 
 });
 
 
-test('a failed worker stays red while other workers run, then clears after recovery', () => {
+test('a failed worker stays yellow while other workers run, then clears after recovery', () => {
   const f = fixture(); let now = 1000;
   const failed = new RuntimeMonitor(join(f.dir, 'runtime.sqlite'), '1', 'login', () => now);
   const active = new RuntimeMonitor(join(f.dir, 'runtime.sqlite'), '1', 'mirror', () => now);
@@ -146,11 +166,34 @@ test('a failed worker stays red while other workers run, then clears after recov
     let result = readConsole(f.dir, accounts, { now: 2000, alive: () => true });
     assert.equal(result.accounts[0].status, 'running');
     assert.equal(result.accounts[0].needsAttention, true);
+    assert.equal(result.accounts[0].light, 'waiting');
     now = 3000; recovered = new RuntimeMonitor(join(f.dir, 'runtime.sqlite'), '1', 'login', () => now);
     recovered.stage('登录成功'); recovered.close();
     result = readConsole(f.dir, accounts, { now: 4000, alive: () => true });
     assert.equal(result.accounts[0].needsAttention, false);
+    assert.equal(result.accounts[0].light, 'running');
   } finally { if (!failed.closed) failed.close(); active.close(); if (recovered && !recovered.closed) recovered.close(); f.cleanup(); }
+});
+
+test('account light follows circuit, recovery and explicit stop while normal waiting stays green', () => {
+  const f = fixture(); let now = 1000;
+  const flow = new RuntimeMonitor(join(f.dir, 'runtime.sqlite'), '1', 'flow', () => now);
+  const db = new DatabaseSync(join(f.dir, 'loop.sqlite'));
+  const status = () => readConsole(f.dir, accounts, { now, alive: () => true }).accounts.map(a => [a.light, a.displayStatus]);
+  try {
+    flow.stage('等待定时任务', 'waiting');
+    db.exec(`CREATE TABLE circuits (scope TEXT PRIMARY KEY, state TEXT);
+      CREATE TABLE exporter_retry (scope TEXT PRIMARY KEY, state TEXT, next_at INTEGER);
+      INSERT INTO circuits VALUES ('x:1','open');`);
+    assert.deepEqual(status(), [['waiting', 'cooldown'], ['idle', 'idle']]);
+    db.exec("UPDATE circuits SET state='half_open'");
+    assert.deepEqual(status()[0], ['waiting', 'probing']);
+    db.exec("UPDATE circuits SET state='closed'; INSERT INTO exporter_retry VALUES ('exporter:1','waiting',2000)");
+    assert.deepEqual(status()[0], ['running', 'running']);
+    db.exec("UPDATE circuits SET state='open'");
+    flow.close('stopped');
+    assert.deepEqual(status()[0], ['stopped', 'stopped']);
+  } finally { flow.close(); db.close(); f.cleanup(); }
 });
 
 test('failed or manually stopped flow takes precedence over later child session completion', () => {

@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Browser, BrowserContext, Page, Response, WebSocket } from 'playwright';
 import { readBrowserAccountPath } from '../account/account-readiness.ts';
-import { BitBrowserClient } from '../browser/bitbrowser-client.ts';
+import { BitBrowserClient, bitBrowserHeadless } from '../browser/bitbrowser-client.ts';
 import { closeBitBrowserWindow } from '../browser/bitbrowser-pool-state.ts';
 import { connectBitBrowserCDP } from '../browser/browser-connection.ts';
 import { findCookieFile, loadCookieJar } from '../browser/cookies.ts';
@@ -55,6 +55,7 @@ type WatchOptions = { accountId: string; username: string; signal: AbortSignal; 
   acceptsChat?: (event: ChatEvent) => boolean;
   onPinEntered?: () => void;
   onPagesReady?: (pages: { chat: Page; notifications: Page }) => void;
+  onNotificationRecovery?: () => void;
   onChat: (event: ChatEvent) => void; onChatText: (event: ChatEvent, text: string) => void;
   onFollow: (event: FollowEvent) => void; onConnection: (connected: boolean) => void };
 
@@ -115,6 +116,7 @@ export async function watchBrowserActivity(context: BrowserContext, opts: WatchO
   const withChat = opts.withChat ?? (async <T>(action: () => Promise<T>) => action());
   let socket: WebSocket | undefined;
   let authenticated = false, connected = false, nextNotificationLoad = 0;
+  let lastNotificationAt = Date.now();
   let socketDeadline = 0, hadSocket = false;
   const seen = new Set<string>(), pending: ChatEvent[] = [];
   let messageWork = Promise.resolve(), attemptedPin: string | null = null, queuedMessages = 0;
@@ -190,8 +192,15 @@ export async function watchBrowserActivity(context: BrowserContext, opts: WatchO
     }
     if (!response.ok()) return;
     const body = await response.json();
-    if (body?.data?.viewer_v2?.user_results?.result?.rest_id !== opts.accountId) return;
-    nextNotificationLoad = Math.max(nextNotificationLoad, Date.now() + notificationInterval);
+    const viewer = body?.data?.viewer_v2?.user_results?.result;
+    if (signal.aborted || viewer?.rest_id !== opts.accountId) return;
+    const now = Date.now();
+    nextNotificationLoad = Math.max(nextNotificationLoad, now + notificationInterval);
+    if (Array.isArray(viewer.notification_timeline?.timeline?.instructions)) {
+      const recovered = now - lastNotificationAt >= 2 * notificationInterval;
+      lastNotificationAt = now;
+      if (recovered) opts.onNotificationRecovery?.();
+    }
     for (const event of parseFollowNotifications(body, opts.accountId, opts.since)) dispatch(event, opts.onFollow);
   };
 
@@ -238,10 +247,6 @@ export async function watchBrowserActivity(context: BrowserContext, opts: WatchO
   }
 }
 
-export async function watchBitBrowserActivity(apiUrl: string, opts: WatchOptions) {
-  await withBitBrowserActivityContext(apiUrl, opts.accountId, opts.signal, context => watchBrowserActivity(context, opts));
-}
-
 export async function withBitBrowserActivityContext(apiUrl: string, accountId: string, signal: AbortSignal, action: (context: BrowserContext) => Promise<void>) {
   const file = await findCookieFile(accountId);
   if (!file) throw new Error('账号缺少 Cookie 文件');
@@ -256,7 +261,7 @@ export async function withBitBrowserActivityContext(apiUrl: string, accountId: s
     if (!await client.isolated(id)) throw new Error('监听窗口数据同步未关闭');
     signal.throwIfAborted();
     opened = true;
-    const { ws } = await client.open(id, [], { loadExtensions: false });
+    const { ws } = await client.open(id, [], { loadExtensions: false, headless: bitBrowserHeadless() });
     signal.throwIfAborted();
     browser = await connectBitBrowserCDP(ws);
     const context = browser.contexts()[0];

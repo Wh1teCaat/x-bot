@@ -1,6 +1,6 @@
-/** 固定规则：关注与粉丝都大于 50，且两者相差不超过三倍。 */
+/** 关注数与粉丝数均须超过最低门槛，较大值最多是较小值的两倍。 */
 export const MIN_FOLLOW_COUNT = 50;
-export const MAX_FOLLOW_RATIO = 3;
+export const MAX_FOLLOW_RATIO = 2;
 
 type Metrics = {
   followers_count?: unknown;

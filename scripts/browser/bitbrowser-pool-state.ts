@@ -1,12 +1,11 @@
 import type { Browser } from 'playwright';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { BitBrowserClient, localBitBrowserOrigin } from './bitbrowser-client.ts';
+import { BitBrowserClient, bitBrowserHeadless, localBitBrowserOrigin } from './bitbrowser-client.ts';
 import { withExporterLock } from './exporter-lock.ts';
 import { downloadExtension } from './download-extension.ts';
-import { COMMENTCRATE_EXTENSION_ID } from './extension-packages.ts';
+import { COMMENTCRATE_EXTENSION_ID, XPORTER_EXTENSION_ID } from './extension-packages.ts';
 import { EXPORTER24_EXTENSION_ID } from './exporter24.ts';
-import { prepareInstrumentedExporter } from './exporter-instrumentation.ts';
 import { connectBitBrowserCDP } from './browser-connection.ts';
 import { pageAction } from './action-delay.ts';
 
@@ -41,8 +40,9 @@ async function saveBitPool(root: string, pool: BitPool) {
 export async function poolExtensions(root: string) {
   const packages = resolve(root, 'extension-packages');
   const crate = await downloadExtension(COMMENTCRATE_EXTENSION_ID, packages);
-  const exporter = await prepareInstrumentedExporter(await downloadExtension(EXPORTER24_EXTENSION_ID, packages));
-  return [crate, exporter];
+  const exporter = await downloadExtension(EXPORTER24_EXTENSION_ID, packages);
+  const xporter = await downloadExtension(XPORTER_EXTENSION_ID, packages);
+  return [crate, exporter, xporter];
 }
 
 async function verifySlot(client: BitBrowserClient, slot: BitPoolSlot, paths: string[]) {
@@ -50,11 +50,11 @@ async function verifySlot(client: BitBrowserClient, slot: BitPoolSlot, paths: st
   if (await client.isOpen(slot.id)) throw new Error(`空位 ${slot.number} 正在使用，请关闭后重试`);
   let opened = false, browser: Browser | undefined;
   try {
-    const result = await client.open(slot.id, paths); opened = true;
+    const result = await client.open(slot.id, paths, { headless: bitBrowserHeadless() }); opened = true;
     browser = await connectBitBrowserCDP(result.ws);
     const context = browser.contexts()[0];
     if (!context) throw new Error('缺少浏览器上下文');
-    for (const [id, path] of [[COMMENTCRATE_EXTENSION_ID, 'popup/popup.html'], [EXPORTER24_EXTENSION_ID, 'index.html']]) {
+    for (const [id, path] of [[COMMENTCRATE_EXTENSION_ID, 'popup/popup.html'], [EXPORTER24_EXTENSION_ID, 'index.html'], [XPORTER_EXTENSION_ID, 'popup/popup.html']]) {
       const page = await pageAction(() => context.newPage());
       try {
         await pageAction(() => page.goto(`chrome-extension://${id}/${path}`, { waitUntil: 'domcontentloaded', timeout: 30000 }), page);

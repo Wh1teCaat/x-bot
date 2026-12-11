@@ -4,8 +4,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AccountStore } from '../../src/account-store.ts';
 import { open, readFile, unlink } from 'node:fs/promises';
 import { fetchXWithCircuit } from '../../src/x-api-circuit.ts';
+import type { FollowerRelationship } from '../../src/follow-store.ts';
 
 const BASE = 'https://api.x.com/2/activity';
+const MINUTE_MS = 60_000;
+const MAX_BACKFILL_MINUTES = 5;
 
 export type ActivityHttp = (path: string, init?: RequestInit) => Promise<Response>;
 
@@ -15,6 +18,7 @@ export type FollowEvent = {
   followerId: string;
   followerUsername: string;
   accountId: string;
+  verifiedRelationship?: Exclude<FollowerRelationship, 'unknown'>;
 };
 
 export type DmEvent = { eventId: string; messageId: string; accountId: string; senderId: string; text: string; occurredAt?: string };
@@ -71,25 +75,29 @@ export function makeActivityApi(opts: {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT 无效');
   if (useAppToken && !appToken) throw new Error('请在 .env 配置 X_ACTIVITY_APP_BEARER_TOKEN');
   return async (path, init = {}) => {
-    let token: string;
-    if (useAppToken) {
-      token = appToken!;
-    } else {
-      const local = await fetch(`http://127.0.0.1:${port}/api/accounts/${accountId}/me`, { headers: { 'X-Local-Request': '1' }, signal: controller.signal });
-      if (!local.ok) throw new Error(`本地授权服务检查失败（HTTP ${local.status}），请检查账号授权及 X 网络连接`);
-      const store = new AccountStore('.data');
-      try {
-        const account = store.getByUuid(accountId);
-        if (!account?.authenticated || !account.accessToken) throw new Error('数据库中没有该账号的有效授权');
-        token = account.accessToken;
-      } finally { store.close(); }
-    }
-    const response = await fetchXWithCircuit(BASE + path, { ...init, headers: { Authorization: `Bearer ${token}`, ...init.headers }, signal: controller.signal });
-    if (!response.ok) {
-      const detail = (await response.text()).slice(0, 1000).replaceAll(token, '[已隐藏]');
-      throw new Error(`X API HTTP ${response.status}: ${init.method || 'GET'} ${path.split('?')[0]}: ${detail}`);
-    }
-    return response;
+    const connecting = new AbortController();
+    const timeout = setTimeout(() => connecting.abort(new DOMException('连接 Activity API 超时', 'TimeoutError')), 30_000);
+    const signal = AbortSignal.any([controller.signal, connecting.signal, ...(init.signal ? [init.signal] : [])]);
+    try {
+      let token = appToken;
+      if (!useAppToken) {
+        const local = await fetch(`http://127.0.0.1:${port}/api/accounts/${accountId}/me`, { headers: { 'X-Local-Request': '1' }, signal });
+        await local.body?.cancel().catch(() => {});
+        if (!local.ok) throw new Error(`本地授权服务检查失败（HTTP ${local.status}），请检查账号授权及 X 网络连接`);
+        const store = new AccountStore('.data');
+        try {
+          const account = store.getByUuid(accountId);
+          if (!account?.authenticated || !account.accessToken) throw new Error('数据库中没有该账号的有效授权');
+          token = account.accessToken;
+        } finally { store.close(); }
+      }
+      const response = await fetchXWithCircuit(BASE + path, { ...init, headers: { Authorization: `Bearer ${token}`, ...init.headers }, signal });
+      if (!response.ok) {
+        const detail = (await response.text()).slice(0, 1000).replaceAll(token!, '[已隐藏]');
+        throw Object.assign(new Error(`X API HTTP ${response.status}: ${init.method || 'GET'} ${path.split('?')[0]}: ${detail}`), { status: response.status });
+      }
+      return response;
+    } finally { clearTimeout(timeout); }
   };
 }
 
@@ -106,18 +114,36 @@ export async function ensureFollowSubscription(api: ActivityHttp, accountId: str
   return '已有关注事件订阅。';
 }
 
-/** 持续读取 Activity 流；每条有效入站关注事件回调一次，不补漏、不保存。 */
-export async function receiveFollowEvents(api: ActivityHttp, controller: AbortController, onFollow: (event: FollowEvent) => void, onState: (state: string) => void = () => {}, onDm: (event: DmEvent) => void = () => {}, onChat: (event: ChatEvent) => void = () => {}): Promise<void> {
+/** 持续读取 Activity 流。启用回关补漏时，短断线请求回放，其他空档交给粉丝对账。 */
+export async function receiveFollowEvents(api: ActivityHttp, controller: AbortController, onFollow: (event: FollowEvent) => void, onState: (state: string) => void = () => {}, onDm: (event: DmEvent) => void = () => {}, onChat: (event: ChatEvent) => void = () => {}, onFollowerSync?: () => void,
+  fallbackToBrowser = false): Promise<void> {
   let retry = 1;
+  let failures = 0;
+  let lastReceivedAt: number | undefined;
+  let backfillSupported = true;
   while (!controller.signal.aborted) {
     let connectedAt = 0;
     try {
       onState('连接关注事件流');
-      const response = await api('/stream');
+      const requestedAt = Date.now();
+      const gap = lastReceivedAt === undefined ? Infinity : Math.max(1, requestedAt - lastReceivedAt);
+      let backfill = onFollowerSync && backfillSupported && gap <= MAX_BACKFILL_MINUTES * MINUTE_MS
+        ? Math.ceil(gap / MINUTE_MS) : 0;
+      let response: Response;
+      try { response = await api(backfill ? `/stream?backfill_minutes=${backfill}` : '/stream'); }
+      catch (error) {
+        if (!backfill || !/X API HTTP (400|403|422):/.test(String(error))) throw error;
+        backfillSupported = false;
+        backfill = 0;
+        console.warn('X 拒绝 Activity 回放参数，改用普通连接与粉丝对账。');
+        response = await api('/stream');
+      }
       if (!response.body) throw new Error('X 未返回流数据');
-      onState('监听关注与回关事件');
-      console.log('Activity 流已连接。');
       connectedAt = Date.now();
+      lastReceivedAt ??= connectedAt;
+      onState('监听关注与回关事件');
+      console.log(backfill ? `Activity 流已连接，已请求回放最近 ${backfill} 分钟。` : 'Activity 流已连接。');
+      if (!backfill) onFollowerSync?.();
       const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
       let buffer = '';
       try {
@@ -133,6 +159,11 @@ export async function receiveFollowEvents(api: ActivityHttp, controller: AbortCo
             try { item = JSON.parse(text); } catch { console.error('收到无法解析的流数据，跳过'); continue; }
             if (item.errors?.length) console.error('流返回错误：', JSON.stringify(item.errors));
             const event = item.data;
+            // 回放会覆盖同一流中的私信订阅，只补关注事件。
+            if (backfill && (event?.event_type === 'chat.received' || event?.event_type === 'dm.received')) {
+              const occurredAt = Date.parse(event.created_at);
+              if (!Number.isFinite(occurredAt) || occurredAt < requestedAt) continue;
+            }
             if (event?.event_type === 'chat.received') {
               const chat = parseChatEvent(event);
               if (chat) onChat(chat);
@@ -153,13 +184,18 @@ export async function receiveFollowEvents(api: ActivityHttp, controller: AbortCo
               accountId: target.id,
             });
           }
+          // 空行是保活信号，安静的账号也能据此计算断线长度。
+          if (lines.length) lastReceivedAt = Date.now();
         }
       } finally { await reader.cancel().catch(() => {}); }
-      if (!controller.signal.aborted) console.error('连接结束，准备重连；断线期间可能漏事件。');
+      if (!controller.signal.aborted) throw new Error('Activity 流连接已结束');
     } catch (error) {
       if (controller.signal.aborted) break;
       const message = error instanceof Error ? error.message : String(error);
       if (/X API HTTP (400|401|403|404):/.test(message)) throw error;
+      if (connectedAt && Date.now() - connectedAt >= MINUTE_MS) failures = 0;
+      failures++;
+      if (fallbackToBrowser && (failures >= 3 || /X API HTTP (402|429):/.test(message))) throw error;
       const causeCode = (error as any)?.cause?.code;
       const detail = typeof causeCode === 'string' && /^[A-Z0-9_]{1,40}$/.test(causeCode) ? `（${causeCode}）` : '';
       console.error(`Activity 流连接中断：${message}${detail}；准备重连，断线期间可能漏事件。`);

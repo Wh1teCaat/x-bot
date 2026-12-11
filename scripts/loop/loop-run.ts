@@ -1,17 +1,18 @@
 import { xTaskResponse } from '../browser/x-task-response.ts';
 import { getTaskPage } from '../browser/task-pages.ts';
 import '../../src/runtime-config.ts';
-import { xApiEnabled } from '../../src/runtime-config.ts';
+import { xAccountApiEnabled, xApiEnabled } from '../../src/runtime-config.ts';
 /** 执行博主帖子采集、导出、固定规则筛选、可选评估和关注的单轮阶段。 */
 
 import { monitorProcess } from '../../src/runtime-monitor.ts';
 import { stageLabels } from '../../src/console-data.ts';
 import { connectTestingBrowser } from '../browser/browser-connection.ts';
 import { createProfileVisitDelay, pageAction } from '../browser/action-delay.ts';
-import { openExporter24, readExporter24Counts, EXPORTER24_EXTENSION_ID } from '../browser/exporter24.ts';
-import { withExporterLock, withExporterRetryLock } from '../browser/exporter-lock.ts';
-import { FollowerCheckpoints, readFollowerBatch, stopFollowerBatchForRetry, FOLLOWER_INTERVAL_MS, FollowerHistoryError } from '../browser/follower-batch.ts';
-import { ExporterRetry, ExporterError, ExporterRetryExhaustedError } from '../browser/exporter-retry.ts';
+import { openExporter24, readExporter24Counts } from '../browser/exporter24.ts';
+import { ExporterError, ExporterRetryExhaustedError, isRetryableExporterError, nextExporter24LookupRetry } from '../browser/exporter-retry.ts';
+import { isXLogoOnly, XPageLogoTimeout } from '../browser/x-page-logo.ts';
+import { FollowerCheckpoints, FOLLOWER_INTERVAL_MS } from '../browser/follower-batch.ts';
+import { openXPorter, readXPorterFollowerBatch } from '../browser/xporter.ts';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
@@ -28,7 +29,7 @@ import { FollowOutbox } from '../../src/follow-outbox.ts';
 import { ResilienceStore, classifyFailure, retryTransient } from './resilience.ts';
 import { parseLoopArguments } from './loop-arguments.ts';
 import { AccountStore } from '../../src/account-store.ts';
-import { ProcessedPosts } from './processed-posts.ts';
+import { postId, ProcessedPosts } from './processed-posts.ts';
 import { readBrowserAccountPath } from '../account/account-readiness.ts';
 import { hasActivePageJob, runPageScope, xPageScope } from '../browser/x-page-scope.ts';
 
@@ -103,11 +104,13 @@ try {
     if (args.accountId && state.followAccountId && args.accountId !== state.followAccountId) throw new Error('恢复任务的授权账号与原任务不一致');
     if (args.username && state.browserUsername && args.username.toLowerCase() !== state.browserUsername.toLowerCase()) throw new Error('恢复任务的浏览器账号与原任务不一致');
     if (args.blogger && state.blogger && args.blogger.toLowerCase() !== state.blogger.toLowerCase()) throw new Error('恢复任务的博主与原任务不一致');
-    if (stage === 'export' && state.phase === 'replies') {
-      state.export = await findSavedReplyExport(db, state.followAccountId, state.post?.url, runId);
-    }
-    if ((stage === 'export' && (state.phase !== 'replies' || !state.export)) || (stage === 'followers-export' && !state.followerBatchMode)) {
+    if ((stage === 'export' && (state.phase !== 'replies' || !postId(state.post?.url))) ||
+        (stage === 'followers-export' && !state.followerBatchMode)) {
       throw new Error('导出阶段曾中断，无法确认插件是否停止；请先检查 Chrome 中的插件状态');
+    }
+    if (stage === 'export') {
+      // 只恢复保存的原帖。已有 CSV 要重新验证，缺失时由扫描器核对插件任务后重新导出。
+      state.export = await findSavedReplyExport(db, state.followAccountId, state.post.url, runId);
     }
     blogger = state.blogger || blogger;
     if (!handle.test(blogger)) throw new Error('恢复任务缺少博主；请用 --blogger <用户名> 指定');
@@ -193,6 +196,7 @@ try {
     await getCollectorPage(context); await pageAction(() => page.bringToFront(), page);
     if (state.browserUsername) {
       const href = await readBrowserAccountPath(page);
+      if (!href && await isXLogoOnly(page)) throw new XPageLogoTimeout();
       if (href?.toLowerCase() !== `/${state.browserUsername.toLowerCase()}`) throw new Error('浏览器登录账号与授权账号不一致');
     }
     return page;
@@ -204,6 +208,9 @@ try {
     const limited = await page.getByText(/sorry, you are rate limited|速率受限|请求过于频繁/i).first().isVisible().catch(() => false);
     if (limited) { resilience.open(pageScope, '页面显示速率限制'); throw new Error('X 页面显示速率受限'); }
   };
+  const boundAccountId = args.accountId || state.followAccountId || process.env.X_FOLLOW_ACCOUNT_ID;
+  const useUserApi = boundAccountId ? xAccountApiEnabled(accountStore.getByUuid(boundAccountId)) : xApiEnabled();
+  let userApiUnavailable = false;
   while (stage !== 'done') {
   // 采集博主最近 10 条有回复的帖子，按新到旧处理。
   if (stage === 'search') {
@@ -271,7 +278,7 @@ try {
       : '';
     console.log(`帖 ${state.postIndex + 1}/${state.posts.length} 回复导出 ${state.export.count} 条${source}；停止原因 ${state.export.stoppedWhy || '未知'}`);
   }
-  // 帖子全部处理完后，用 exporter24 导出博主粉丝 CSV。
+  // 帖子全部处理完后，从 XPorter 读取博主粉丝。
   if (stage === 'followers-export') {
     if (!state.followAccountId) throw new Error('粉丝断点需要绑定授权账号');
     const checkpoint = followerCheckpoints.get(state.followAccountId, state.blogger);
@@ -281,41 +288,18 @@ try {
       continue;
     }
     const page = await getPage();
-    let exporterPage = null;
-    if (args.keepBrowser) {
-      // 常驻粉丝页：复用同一 Chrome 里已经打开的 exporter 页面，避免按 taskId 重新加载。
-      exporterPage = page.context().pages().find(item => !item.isClosed() && item.url().startsWith(`chrome-extension://${EXPORTER24_EXTENSION_ID}/`)) ?? null;
-    }
-    if (!exporterPage) {
-      const openRetry = new ExporterRetry(db, `exporter-open:${state.followAccountId}`);
-      exporterPage = await withExporterRetryLock(state.followAccountId, () => openRetry.run(() => withExporterLock(() => openExporter24(page.context(), { throwOnLoadedError: true })), { guard: guardX }));
-    }
-    if (!exporterPage) throw new Error('未检测到 exporter24 扩展');
-    let batchSaved = false;
+    const xporterPage = await openXPorter(page.context());
     try {
-      const retry = new ExporterRetry(db, `exporter:${state.followAccountId}`);
-      const result = await withExporterRetryLock(state.followAccountId, () => retry.run(() => withExporterLock(async () => {
-        try {
-          return await readFollowerBatch(exporterPage, state.blogger, checkpoint, taskId => {
-            checkpoint.taskId = taskId;
-            followerCheckpoints.save(state.followAccountId, state.blogger, checkpoint);
-          }, guardX, { recoverTimeout: (retry.get()?.attempts || 0) > 0 });
-        } catch (error) {
-          if (error instanceof FollowerHistoryError) throw error;
-          if (!await stopFollowerBatchForRetry(exporterPage)) throw new ExporterError('无法确认 exporter24 任务已停止，请人工检查后恢复', false, error);
-          throw error;
-        }
-      }), { guard: guardX }));
+      const result = await readXPorterFollowerBatch(xporterPage, state.followAccountId, state.blogger, checkpoint, guardX);
       state.followerBatch = result;
       state.phase = 'followers';
       state.post = null;
-      state.export = { count: result.candidates.length, stoppedWhy: 'followers-batch' };
+      state.export = { count: result.scannedCount, skippedProtected: result.skippedProtected, stoppedWhy: 'followers-batch' };
       resilience.resolve(runId, 'followers-export');
       stage = 'filter'; persist('running');
-      batchSaved = true;
-      console.log(`粉丝本批 ${result.candidates.length} 人，开始筛选并入队。`);
+      console.log(`XPorter 粉丝本批读取 ${result.scannedCount} 人，跳过 ${result.skippedProtected} 名私密账号，${result.candidates.length} 人进入候选整理。`);
     } finally {
-      if (batchSaved && !args.keepBrowser) await pageAction(() => exporterPage.close()).catch(() => {});
+      await xporterPage.close().catch(() => {});
     }
   }
   // 按阶段解析回复 CSV 或博主粉丝 CSV；语言筛选/模型评估只用于帖子回复。
@@ -356,7 +340,7 @@ try {
     resilience.resolve(runId, 'filter');
     stage = 'qualify'; persist('running');
   }
-  // 复用 CSV 和断点，API 模式先批量查询；只在浏览器模式保留主页补数。
+  // 优先复用 CSV 和断点。API 暂不可用时，本轮剩余候选改用扩展和主页补数。
   if (stage === 'qualify') {
     state.profileCounts ??= {};
     const allCandidates = [...state.direct, ...state.candidates];
@@ -371,8 +355,8 @@ try {
     };
     applySaved();
     let needCounts = allCandidates.filter(candidate => !hasBoth(candidate));
-    const useApi = Boolean(state.followAccountId && xApiEnabled());
-    if (needCounts.length && useApi) {
+    const useApi = Boolean(state.followAccountId && useUserApi);
+    if (needCounts.length && useApi && !userApiUnavailable && !state.exporterLookupRetry) {
       const accountId = state.followAccountId;
       const client = new LocalFollowClient();
       const names = [...new Set<string>(needCounts.map(candidate => candidate.username.toLowerCase()))];
@@ -388,29 +372,22 @@ try {
           }
         } catch (error) {
           if (error.status === 429) throw Object.assign(error, { source: 'x_api' });
-          throw error;
+          if (!followApiUnavailable(error, true)) throw error;
+          userApiUnavailable = true;
+          console.warn('X API 候选补查暂不可用，本轮剩余候选改用浏览器补数。');
+          break;
         }
         applySaved();
         persist('running');
       }
       needCounts = allCandidates.filter(candidate => !hasBoth(candidate));
-      console.log(`X API 批量补查完成：${names.length} 个用户名，${needCounts.length} 名候选人仍缺计数。`);
+      if (!userApiUnavailable) console.log(`X API 批量补查完成：${names.length} 个用户名，${needCounts.length} 名候选人仍缺计数。`);
     }
     if (needCounts.length) {
       const page = await getPage();
-      let exporterPage = null;
-      try {
-        // 粉丝抓取和补数共用 exporter，同一时间只允许一个任务。
-        const openRetry = new ExporterRetry(db, `exporter-open:${state.followAccountId || 'shared'}`);
-        exporterPage = await withExporterRetryLock(state.followAccountId, () => openRetry.run(() => withExporterLock(() => openExporter24(page.context(), { throwOnLoadedError: true })), { guard: guardX }));
-      } catch (error) {
-        await guardX();
-        if (error instanceof ExporterError && !(error instanceof ExporterRetryExhaustedError)) throw error;
-        console.log(`exporter24 补数未执行：${error?.message || error}`);
-      }
+      const exporterPage = await openExporter24(page.context());
       if (exporterPage) {
         console.log(`检测到 exporter24，用扩展读取 ${needCounts.length} 人的关注/粉丝数。`);
-        const retry = new ExporterRetry(db, `exporter:${state.followAccountId || 'shared'}`);
         let consecutiveFailures = 0;
         try {
           for (let index = 0; index < needCounts.length; index++) {
@@ -419,22 +396,25 @@ try {
             const key = candidate.username.toLowerCase();
             await guardX();
             try {
-              const counts = await withExporterRetryLock(state.followAccountId, () => retry.run(() => withExporterLock(async () => {
-                await guardX();
-                return readExporter24Counts(exporterPage, candidate.username, guardX);
-              }), { guard: guardX }));
+              const counts = await readExporter24Counts(exporterPage, candidate.username, guardX);
               consecutiveFailures = 0;
-              state.profileCounts[key] = counts;
-              if (counts.followers !== undefined) candidate.followers = counts.followers;
-              if (counts.following !== undefined) candidate.following = counts.following;
+              state.profileCounts[key] = { ...state.profileCounts[key], ...counts };
+              if (candidate.followers === undefined && counts.followers !== undefined) candidate.followers = counts.followers;
+              if (candidate.following === undefined && counts.following !== undefined) candidate.following = counts.following;
+              if (state.exporterLookupRetry?.username === key) state.exporterLookupRetry = undefined;
               if ((index + 1) % 10 === 0 || !hasBoth(candidate)) {
                 console.log(`exporter24 ${index + 1}/${needCounts.length}：@${candidate.username} 粉丝 ${counts.followers ?? '未知'}，关注 ${counts.following ?? '未知'}。`);
               }
             } catch (error) {
               if (resilience.circuit(pageScope)?.state === 'open') throw error;
-              if (error instanceof ExporterError) throw error;
+              if (isRetryableExporterError(error)) {
+                const retry = state.exporterLookupRetry = nextExporter24LookupRetry(key, state.exporterLookupRetry);
+                if (!retry.nextAt) throw new ExporterRetryExhaustedError(error);
+                throw new ExporterError(`exporter24 查询 @${candidate.username} 暂时失败：${String(error?.message || error).split('\n', 1)[0]}`, true, error);
+              }
+              if (state.exporterLookupRetry?.username === key) state.exporterLookupRetry = undefined;
               consecutiveFailures++;
-              state.profileCounts[key] = { error: String(error?.message || error).slice(0, 300) };
+              state.profileCounts[key] = { ...state.profileCounts[key], error: String(error?.message || error).slice(0, 300) };
               console.log(`exporter24 失败 @${candidate.username}：${error?.message || error}`);
               if (consecutiveFailures >= 5) {
                 console.log('exporter24 连续失败，改用主页读取剩余用户。');
@@ -452,7 +432,6 @@ try {
       }
 
       needCounts = allCandidates.filter(candidate => !hasBoth(candidate));
-      if (needCounts.length && useApi) throw new Error(`仍有 ${needCounts.length} 名候选人缺少关注或粉丝计数，已保存筛选断点。`);
       if (needCounts.length) {
         console.log(`主页读取剩余 ${needCounts.length} 人的关注/粉丝数；不调用 X API。`);
         await pageAction(() => page.bringToFront(), page);
@@ -467,14 +446,14 @@ try {
             const counts = await readProfileCounts(page, candidate.username, guardX);
             consecutiveFailures = 0;
             state.profileCounts[key] = counts;
-            if (counts.followers !== undefined) candidate.followers = counts.followers;
-            if (counts.following !== undefined) candidate.following = counts.following;
+            if (candidate.followers === undefined && counts.followers !== undefined) candidate.followers = counts.followers;
+            if (candidate.following === undefined && counts.following !== undefined) candidate.following = counts.following;
             if ((index + 1) % 10 === 0 || !hasBoth(candidate)) {
               console.log(`主页读数 ${index + 1}/${needCounts.length}：@${candidate.username} 粉丝 ${counts.followers ?? '未知'}，关注 ${counts.following ?? '未知'}。`);
             }
           } catch (error) {
             // 熔断或明确的限流必须停止整批读取；连续失败也停止，避免静默排除全部候选。
-            if (resilience.circuit(pageScope)?.state === 'open') throw error;
+            if (error instanceof XPageLogoTimeout || resilience.circuit(pageScope)?.state === 'open') throw error;
             consecutiveFailures++;
             if (consecutiveFailures >= 5) throw new Error(`连续 ${consecutiveFailures} 个主页读取失败，已停止：${error?.message || error}`);
             state.profileCounts[key] = { error: String(error?.message || error).slice(0, 300) };
@@ -527,7 +506,7 @@ try {
     resilience.resolve(runId, 'evaluate');
     state.resultPath = output; stage = 'follow'; persist('running');
   }
-  // 保存筛选结果和来源，由关注队列选择 API 或浏览器执行。
+  // 保存筛选结果和来源，由关注队列打开目标主页执行。
   if (stage === 'follow') {
     const selected = selectFollowCandidates({
       qualifiedDirect: state.qualify?.qualifiedDirect || [],
@@ -535,7 +514,7 @@ try {
       evaluations: state.evaluations,
       evaluate: state.phase === 'replies' && options.evaluate,
     });
-    if (state.follow && !state.followAccountId) throw new Error('旧浏览器关注任务需要核对已处理和未确认用户，不能直接切换到 API 续跑');
+    if (state.follow && !state.followAccountId) throw new Error('旧关注任务需要先核对账号和已处理用户，才能加入 Outbox');
     if (followProbe) throw new Error('旧版关注探测不能自动迁移至 Outbox，请先核实旧任务');
     if (state.follow?.matched?.some(item => item.status !== 'queued') || state.followConfirmation) throw new Error('旧版关注任务需要先核实并结束，不能自动迁移到 Outbox');
     console.log(`待关注集合共 ${selected.length} 人，准备写入 Outbox。`);
@@ -544,8 +523,8 @@ try {
     const preferredAccount = args.accountId || state.followAccountId || process.env.X_FOLLOW_ACCOUNT_ID;
     const localAccount = preferredAccount && accountStore.getByUuid(preferredAccount);
     if (localAccount?.invalid) throw new Error('账号已失效，停止处理关注队列');
-    if (!xApiEnabled() && !localAccount?.authenticated) throw new Error('浏览器模式需要指定本地已登录账号');
-    const account = localAccount?.authenticated ? { id: localAccount.uuid, username: localAccount.username } : await client.selectAccount(preferredAccount);
+    if (!useUserApi && !localAccount) throw new Error('浏览器模式需要指定本地账号');
+    const account = localAccount?.uuid ? { id: localAccount.uuid, username: localAccount.username } : await client.selectAccount(preferredAccount);
     if (!state.followAccountId) { state.followAccountId = account.id; persist('running'); }
     const ids: Record<string, string> = Object.assign(Object.create(null), state.followTargetIds);
     for (const candidate of selected) {
@@ -553,10 +532,11 @@ try {
       if (!ids[key] && typeof candidate.userId === 'string' && /^\d{1,19}$/.test(candidate.userId)) ids[key] = candidate.userId;
     }
     const missingIds = selected.filter(candidate => !ids[candidate.username.toLowerCase()]);
-    if (missingIds.length && xApiEnabled()) {
+    if (missingIds.length && useUserApi && !userApiUnavailable) {
       try { Object.assign(ids, await client.lookup(account.id, missingIds)); }
       catch (error) {
-        if (!followApiUnavailable(error, true) && error.status !== 429) throw error;
+        if (followApiUnavailable(error, true)) userApiUnavailable = true;
+        else if (error.status !== 429) throw error;
         console.log('X 用户查询暂不可用，先按用户名写入关注队列。');
       }
       persist('running');
@@ -630,7 +610,8 @@ try {
         if (state.followerBatch) {
           const checkpoint = followerCheckpoints.get(state.followAccountId, state.blogger);
           followerCheckpoints.save(state.followAccountId, state.blogger, {
-            ...checkpoint, offset: state.followerBatch.nextOffset, done: state.followerBatch.done,
+            ...checkpoint, taskId: state.followerBatch.taskId ?? checkpoint.taskId,
+            offset: state.followerBatch.nextOffset, done: state.followerBatch.done,
             due: Date.now() + FOLLOWER_INTERVAL_MS,
           });
         }
@@ -659,7 +640,8 @@ try {
     try {
       db.exec('BEGIN IMMEDIATE');
       if (stage === 'evaluate' && (classification.kind === 'rate_limit' || classification.kind === 'transient')) resilience.open('llm', classification.reason);
-      if (['search', 'export', 'followers-export', 'qualify', 'follow'].includes(stage) && classification.kind === 'rate_limit') resilience.open(pageScope, classification.reason);
+      if (['search', 'export', 'followers-export', 'qualify', 'follow'].includes(stage) &&
+          ['rate_limit', 'page_logo'].includes(classification.kind)) resilience.open(pageScope, classification.reason);
       resilience.failure(runId, stage, classification);
       persist('failed', `${classification.reason}（${classification.kind}）`);
       db.exec('COMMIT');
@@ -673,7 +655,10 @@ try {
       } catch (markError) { console.error(`无法标记任务失败：${markError.message}`); }
     }
   }
-  console.error(`任务停止：${error.message}${runId ? `；任务 ID：${runId}，阶段：${stage}` : ''}`);
+  const expectedRetry = error instanceof ExporterError && error.retryable;
+  const message = `${error.message}${runId ? `；任务 ID：${runId}，阶段：${stage}` : ''}`;
+  if (expectedRetry) console.warn(`等待补查重试：${message}`);
+  else console.error(`任务停止：${message}`);
   process.exitCode = 1;
 } finally {
   if (browser?.isConnected() && !args.keepBrowser) await browser.close();

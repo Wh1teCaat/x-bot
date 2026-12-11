@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ensureCommentCratePermission } from '../scripts/browser/commentcrate-permission.ts';
+import { CommentCratePermissionRequired, ensureCommentCratePermission } from '../scripts/browser/commentcrate-permission.ts';
 
 test('keeps a granted permission unchanged', async () => {
   let calls = 0;
@@ -11,7 +11,7 @@ test('keeps a granted permission unchanged', async () => {
 
 test('does not attempt an interactive permission request in headless mode', async () => {
   const page = { evaluate: async () => false };
-  await assert.rejects(ensureCommentCratePermission(page as any, { headless: true }), /关闭 X_HEADLESS/);
+  await assert.rejects(ensureCommentCratePermission(page as any, { headless: true }), CommentCratePermissionRequired);
 });
 
 test('waits for the user to grant permission and gives actionable timeout', async () => {

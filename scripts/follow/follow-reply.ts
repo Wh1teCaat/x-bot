@@ -1,9 +1,7 @@
-import '../../src/runtime-config.ts';
-import { xApiEnabled } from '../../src/runtime-config.ts';
+import { xAccountApiEnabled } from '../../src/runtime-config.ts';
 /** 独立的回关监听 + 私信回复命令：npm run follow-reply -- <账号数字ID> [--mock] [--app]。 */
 
-import { monitorProcess, recordRuntimeEvent } from '../../src/runtime-monitor.ts';
-import { existsSync } from 'node:fs';
+import { monitorProcess } from '../../src/runtime-monitor.ts';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
@@ -11,11 +9,14 @@ import { FollowStore } from '../../src/follow-store.ts';
 import { AccountStore } from '../../src/account-store.ts';
 import { makeLlm } from '../loop/loop-llm.ts';
 import { ensureHello, generateDmReply, LocalDmClient, createReplyDispatcher } from './dm-reply.ts';
-import { makeActivityApi, ensureFollowSubscription, ensureMessageSubscription, receiveFollowEvents, withActivityStreamLock, type FollowEvent } from './activity-stream.ts';
+import { makeActivityApi, ensureFollowSubscription, ensureMessageSubscription, withActivityStreamLock, type FollowEvent } from './activity-stream.ts';
+import { receiveRecoverableFollowEvents } from './follower-recovery.ts';
 import { createCustomerService } from './customer-service.ts';
 import { queueInboundFollow, completedInboundFollows } from './inbound-follow.ts';
-import { watchBitBrowserActivity } from './browser-activity.ts';
-import { getBitBinding } from '../browser/bitbrowser-binding.ts';
+import { watchBrowserActivity } from './browser-activity.ts';
+import { createBrowserFollowerRecovery } from './browser-follower-recovery.ts';
+import { connectTestingBrowser } from '../browser/browser-connection.ts';
+import { sharedBrowserPort, startSharedBrowser } from '../browser/shared-browser.ts';
 import { withExporterLock } from '../browser/exporter-lock.ts';
 import { requireActiveAccount } from '../account/account-status.ts';
 import { createBrowserDmOutbox } from './browser-dm-outbox.ts';
@@ -24,14 +25,12 @@ import { withChatPageLock } from './account-outbox-lock.ts';
 const accountId = process.argv[2];
 const mock = process.argv.includes('--mock');
 const explicitAppMode = process.argv.includes('--app');
-const useApi = explicitAppMode || xApiEnabled();
 const appToken = process.env.X_ACTIVITY_APP_BEARER_TOKEN;
 if (!/^\d{1,19}$/.test(accountId || '')) {
   console.error('用法：npm run follow-reply -- <账号数字ID> [--mock] [--app]');
   process.exit(1);
 }
-if (!mock && useApi && !appToken) throw new Error('请在 .env 配置 X_ACTIVITY_APP_BEARER_TOKEN');
-if (!mock && !explicitAppMode && (!existsSync('.data/accounts.sqlite') || !existsSync('.data/key'))) throw new Error('找不到账号数据库或加密密钥，请先完成授权，或使用 --app 连接应用流');
+if (!mock && explicitAppMode && !appToken) throw new Error('请在 .env 配置 X_ACTIVITY_APP_BEARER_TOKEN');
 
 const controller = new AbortController();
 process.once('SIGINT', () => controller.abort());
@@ -54,7 +53,9 @@ async function runMockSelfTest(accountId: string): Promise<void> {
   }
 
   console.log('\n2) 私信生成（mock LLM）:');
-  const mockGenerate = async (follower: { username: string }) => ensureHello(`there, thanks for following, ${follower.username || 'friend'}!`);
+  const mockGenerate = (follower: { username: string }) => generateDmReply({ chat: { completions: { create: async () => ({
+    choices: [{ finish_reason: 'stop', message: { content: `hello @${follower.username}, thanks for following and please reach us on WhatsApp at +852 5712 7467.` } }],
+  }) } } }, follower);
   const generated = await mockGenerate({ username: 'alice' });
   console.log(`   生成: ${JSON.stringify(generated)}`);
   if (!/^hello\b/i.test(generated)) throw new Error('生成结果未以 hello 开头');
@@ -93,96 +94,158 @@ async function runReal(accountId: string): Promise<void> {
   const telemetry = monitorProcess(accountId, 'activity');
   telemetry.stage('准备回关与私信监听');
   const runListener = async () => {
-    const account = explicitAppMode ? null : requireActiveAccount(accountId);
+    let browserHost: ReturnType<typeof startSharedBrowser> | undefined;
+    async function browserPort() {
+      const inherited = sharedBrowserPort(accountId);
+      if (inherited) return inherited;
+      controller.signal.throwIfAborted();
+      const host = browserHost = startSharedBrowser(accountId, process.env, true);
+      const cancel = () => { void host.close(); };
+      controller.signal.addEventListener('abort', cancel, { once: true });
+      try {
+        Object.assign(process.env, await host.ready);
+        void host.closed.then(() => {
+          if (!controller.signal.aborted) console.warn('账号共享浏览器已退出，停止监听。');
+          controller.abort();
+        });
+      }
+      catch (error) { await host.close(); browserHost = undefined; throw error; }
+      finally { controller.signal.removeEventListener('abort', cancel); }
+      return sharedBrowserPort(accountId)!;
+    }
+    let account = explicitAppMode ? null : requireActiveAccount(accountId);
+    const useApi = explicitAppMode || xAccountApiEnabled(account);
+    if (account && !account.username) {
+      await browserPort();
+      account = requireActiveAccount(accountId);
+    }
     const getPin = () => {
       const store = new AccountStore('.data');
       try { return store.getXChatPin(accountId); } finally { store.close(); }
     };
+    const apiController = new AbortController();
+    const abortApi = () => apiController.abort();
     const apiDm = useApi ? new LocalDmClient() : null;
+    const fallbackToBrowser = useApi && !explicitAppMode;
     const browserOutbox = createBrowserDmOutbox(accountId, account?.username ?? '', controller.signal, getPin, '.data',
-      apiDm ? (acct, peer, text) => apiDm.send(acct, peer, text) : undefined);
+      apiDm ? (acct, peer, text) => apiDm.send(acct, peer, text) : undefined,
+      fallbackToBrowser ? error => {
+        console.warn(`私信 API 暂不可用，切换网页监听与回复：${error instanceof Error ? error.message : String(error)}`);
+        abortApi();
+      } : undefined);
     const dmClient = browserOutbox;
     let llm: any = null;
     const llmConfigured = Boolean(process.env.LLM_API_KEY && process.env.LLM_MODEL && process.env.LLM_BASE_URL);
-    let llmWarningLogged = false;
     const ensureLlm = () => { if (!llm) llm = makeLlm(); return llm; };
-    const customer = createCustomerService({ llm: ensureLlm, dm: dmClient, requireConnection: true, accountId, llmWelcome: true });
-    customer.startFollowupMonitoring();
+    const customer = createCustomerService({ llm: llmConfigured ? ensureLlm : undefined, dm: dmClient, accountId });
     let streamConnected = false;
-    const welcome = (acct: string, peer: string, username: string) => {
-      if (llmConfigured) customer.queueWelcome(acct, peer, username);
-    };
-    const scan = () => { for (const item of completedInboundFollows()) if (item.account_id === accountId) welcome(item.account_id, item.target_id, item.username); };
-    const worker = process.argv.includes('--no-outbox') ? null : spawn(process.execPath, ['scripts/follow/outbox-worker.ts', accountId, ...(process.argv.includes('--confirm-follow') ? ['--confirm-follow'] : [])], { stdio: 'inherit' });
-    worker?.once('error', () => console.error('关注队列启动失败；请检查日志并手动启动 Outbox。'));
+    const scan = () => { for (const item of completedInboundFollows()) if (item.account_id === accountId) customer.queueWelcome(item.account_id, item.target_id, item.username); };
+    const noOutbox = process.argv.includes('--no-outbox');
+    let worker: ReturnType<typeof spawn> | undefined;
+    let workerClosed: Promise<void> | undefined;
     const timer = setInterval(() => { try { if (streamConnected) scan(); } catch { console.error('检查已确认回关失败，将稍后重试。'); } }, 5000);
 
     const connection = (ready: boolean, state: string) => {
       streamConnected = ready;
-      customer.setConnection(ready);
       telemetry.stage(state, ready ? 'running' : 'waiting');
     };
     const onFollow = (event: FollowEvent) => {
       if (event.accountId !== accountId) return;
-      const eventMessage = JSON.stringify({ eventId: event.eventId, time: event.occurredAt, followerId: event.followerId, follower: event.followerUsername, accountId: event.accountId });
-      if (event.accountId === accountId) console.log(eventMessage);
-      {
-        const { outcome, status, queued } = queueInboundFollow(event);
-        if (event.accountId === accountId) console.log(`关注事件已保存：${outcome}`);
-        else recordRuntimeEvent(event.accountId, `${eventMessage}\n关注事件已保存：${outcome}`);
-        if (queued) console.log(`已将 @${event.followerUsername || event.followerId} 加入回关队列。`);
-        if (status === 'following') {
-          if (llmConfigured || !customer.hasPin(event.accountId)) welcome(event.accountId, event.followerId, event.followerUsername);
-          else if (!llmConfigured && !llmWarningLogged) { llmWarningLogged = true; console.log('未配置 LLM，跳过回关私信回复。'); }
-        }
+      const { outcome, confirmedMutual, queued } = queueInboundFollow(event);
+      if (!event.verifiedRelationship || outcome !== '重复事件' || queued) {
+        console.log(JSON.stringify({ eventId: event.eventId, time: event.occurredAt, followerId: event.followerId, follower: event.followerUsername, accountId: event.accountId }));
+        console.log(`关注事件已保存：${outcome}`);
       }
+      if (queued) console.log(`已将 @${event.followerUsername || event.followerId} 加入回关队列。`);
+      if (confirmedMutual) customer.queueWelcome(event.accountId, event.followerId, event.followerUsername);
     };
     try {
-      if (!llmConfigured) console.log('未配置 LLM，暂停生成欢迎和回复消息。');
+      if (!noOutbox) {
+        if (!explicitAppMode) await browserPort();
+        worker = spawn(process.execPath, ['scripts/follow/outbox-worker.ts', accountId, ...(process.argv.includes('--confirm-follow') ? ['--confirm-follow'] : [])], { stdio: 'inherit' });
+        workerClosed = new Promise<void>(resolveExit => worker!.once('close', () => resolveExit()));
+        worker.once('error', () => console.error('关注队列启动失败；请检查日志并手动启动 Outbox。'));
+      }
+      if (!llmConfigured) console.log('未配置 LLM，欢迎使用预设语，暂停自动回复。');
       console.log(`事件监听和私信发送方式：${useApi ? 'X API' : 'Playwright + 网页 WebSocket'}`);
+      const since = Date.now();
       if (useApi) {
-        const api = makeActivityApi({ accountId, useAppToken: true, appToken, controller });
-        const userApi = makeActivityApi({ accountId, useAppToken: false, controller });
-        console.log(await ensureFollowSubscription(api, accountId, userApi));
-        for (const eventType of ['dm.received', 'chat.received'] as const) {
-          try { console.log(await ensureMessageSubscription(api, accountId, eventType, userApi)); }
-          catch (error) { console.error(`${eventType} 订阅失败：${error instanceof Error ? error.message : String(error)}`); }
+        controller.signal.addEventListener('abort', abortApi, { once: true });
+        try {
+          controller.signal.throwIfAborted();
+          await withActivityStreamLock(async () => {
+            const api = makeActivityApi({ accountId, useAppToken: true, appToken, controller: apiController });
+            const userApi = makeActivityApi({ accountId, useAppToken: false, controller: apiController });
+            console.log(await ensureFollowSubscription(api, accountId, userApi));
+            for (const eventType of ['dm.received', 'chat.received'] as const) {
+              try { console.log(await ensureMessageSubscription(api, accountId, eventType, userApi)); }
+              catch (error) {
+                if (fallbackToBrowser && eventType === 'chat.received') throw error;
+                console.error(`${eventType} 订阅失败：${error instanceof Error ? error.message : String(error)}`);
+              }
+            }
+            await receiveRecoverableFollowEvents({ accountId, api, controller: apiController, onFollow, fallbackToBrowser,
+              onState: state => connection(state === '监听关注与回关事件', state),
+              onDm: customer.dm,
+              onChat: customer.chat,
+            });
+          });
+        } catch (error) {
+          if (!fallbackToBrowser) throw error;
+          if (!controller.signal.aborted) console.warn(`Activity API 暂不可用，切换网页监听与回复：${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+          abortApi();
+          controller.signal.removeEventListener('abort', abortApi);
         }
-        await receiveFollowEvents(api, controller, onFollow, state => connection(state === '监听关注与回关事件', state),
-          event => { if (llmConfigured && event.accountId === accountId) customer.dm(event); }, event => { if (llmConfigured && event.accountId === accountId) customer.chat(event); });
-        return;
+        if (!fallbackToBrowser || controller.signal.aborted) return;
+        connection(false, 'X API 暂不可用，准备网页监听与回复');
+        browserOutbox.preferBrowser();
       }
 
       const { username } = requireActiveAccount(accountId);
-      const apiUrl = (await getBitBinding(accountId))?.apiUrl || process.env.BITBROWSER_API_URL || 'http://127.0.0.1:54345';
-      const since = Date.now();
       for (;;) {
         if (controller.signal.aborted) break;
         requireActiveAccount(accountId);
         connection(false, '准备网页回关与私信监听');
         try {
-          await watchBitBrowserActivity(apiUrl, {
-            accountId, username, since, signal: controller.signal,
-            getPin,
-            withChat: action => withChatPageLock(accountId, action),
-            onPagesReady: pages => browserOutbox.bind(pages),
-            onFollow,
-            onChat: event => {
-              console.log(`WebSocket 收到 XChat 消息：账号 ${accountId}，发送者 ${event.senderId}，消息 ID ${event.messageId}。`);
-              customer.observeBrowserChat(event);
-            },
-            onChatText: (event, text) => { if (llmConfigured) customer.browserChat(event, text); },
-            onConnection: ready => connection(ready, ready ? '监听网页登录通知与聊天 WebSocket' : '等待聊天 WebSocket 连接'),
-          });
+          const browser = await connectTestingBrowser({ port: await browserPort(), noDefaults: true });
+          try {
+            const context = browser.contexts()[0];
+            if (!context) throw new Error('共享浏览器没有上下文');
+            const recovery = createBrowserFollowerRecovery(context, accountId, controller.signal, onFollow);
+            try {
+              await watchBrowserActivity(context, {
+                accountId, username, since, signal: controller.signal,
+                getPin,
+                withChat: action => withChatPageLock(accountId, action),
+                onPagesReady: pages => browserOutbox.bind(pages),
+                onNotificationRecovery: recovery.request,
+                onFollow,
+                onChat: event => {
+                  console.log(`WebSocket 收到 XChat 消息：账号 ${accountId}，发送者 ${event.senderId}，消息 ID ${event.messageId}。`);
+                },
+                onChatText: customer.browserChat,
+                onConnection: ready => {
+                  connection(ready, ready ? '监听网页登录通知与聊天 WebSocket' : '等待聊天 WebSocket 连接');
+                  if (ready) recovery.request();
+                },
+              });
+            } finally { await recovery.close(); }
+          } finally { await browser.close().catch(() => {}); }
         } catch {
-          if (!controller.signal.aborted) console.warn('网页监听中断，30 秒后重试。请检查比特浏览器和 X Cookie。');
+          if (!controller.signal.aborted) console.warn('网页监听中断，30 秒后重试。请检查 Playwright 浏览器和 X Cookie。');
         } finally { browserOutbox.bind(undefined); }
         await delay(30_000, undefined, { signal: controller.signal }).catch(() => {});
       }
-    } finally { clearInterval(timer); if (worker?.exitCode === null) worker.kill('SIGTERM'); await customer.close(); browserOutbox?.close(); }
+    } finally {
+      clearInterval(timer);
+      if (worker?.exitCode === null && worker.signalCode === null) worker.kill('SIGTERM');
+      await workerClosed;
+      try { await customer.close(); }
+      finally { browserOutbox.close(); await browserHost?.close(); }
+    }
   };
-  if (useApi) await withActivityStreamLock(runListener);
-  else await withExporterLock(runListener, { lockPath: resolve('.data', `browser-activity-${accountId}.lock`), timeoutMs: 1000 });
+  await withExporterLock(runListener, { lockPath: resolve('.data', `browser-activity-${accountId}.lock`), timeoutMs: 1000 });
 }
 
 async function main() {

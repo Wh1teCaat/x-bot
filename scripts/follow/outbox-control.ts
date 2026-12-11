@@ -4,7 +4,7 @@ if (!/^\d{1,19}$/.test(account || '') || !['status', 'retry'].includes(command) 
 const box = new FollowOutbox('.data/following.sqlite');
 try {
   if (command === 'status') {
-    const rows = box.db.prepare('SELECT target_id, username, source, status, error FROM follow_outbox WHERE account_id=? ORDER BY updated_at,target_id').all(account);
+    const rows = box.db.prepare('SELECT target_id, username, source, priority, status, error FROM follow_outbox WHERE account_id=? ORDER BY updated_at,target_id').all(account);
     console.log(JSON.stringify(rows, null, 2));
   } else {
     const follow = box.db.prepare('SELECT status FROM follows WHERE account_id=? AND target_id=?').get(account, target) as { status?: string } | undefined;

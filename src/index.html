@@ -3,84 +3,357 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>X 账号授权与 Cookie 导入</title>
+  <title>X 账号设置 | X Bot</title>
   <style>
-:root{color-scheme:light;--ink:#172b2a;--muted:#6c7c78;--line:#dce5df;--green:#18734d;--bg:#f4f6f2;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:var(--green);text-decoration:none}a:hover{text-decoration:underline}button,input,select{font:inherit}button,a,input,select,summary{outline-offset:5px}button{cursor:pointer;border:1px solid var(--line);background:white;color:var(--ink);border-radius:8px;padding:7px 13px}button:hover{background:#edf3ed}button:disabled{opacity:.55;cursor:wait}[hidden]{display:none!important}header{height:72px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;padding:0 5vw;background:#fcfdfb}.brand{display:flex;align-items:center;gap:11px;font-weight:700;letter-spacing:1px}.brand b{background:var(--ink);color:#fff;width:32px;height:32px;border-radius:9px;text-align:center;line-height:32px;font-size:20px}nav{display:flex;gap:26px;height:100%;align-items:center}nav a{color:var(--muted);height:100%;display:flex;align-items:center}nav a[aria-current]{color:var(--ink);border-bottom:2px solid var(--green)}main{max-width:1320px;margin:auto;padding:38px 5vw 48px}.eyebrow{font:11px var(--mono);letter-spacing:2px;color:var(--green);margin:0 0 10px}.title-row{display:flex;justify-content:space-between;align-items:center;gap:16px}h1{font-size:30px;letter-spacing:-1px;line-height:1.25;margin:0 0 10px}p{margin:0;color:var(--muted)}
-h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px solid var(--line);border-radius:12px;background:white;padding:22px;margin-bottom:16px}.panel p{margin-bottom:16px}.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:16px}.primary{background:var(--green);border-color:var(--green);color:white}.primary:hover{background:#125c3d}small{color:var(--muted)}code{font-family:var(--mono);overflow-wrap:anywhere}textarea{width:100%;min-height:220px;resize:vertical;border:1px solid var(--line);border-radius:8px;background:#fcfdfb;color:var(--ink);padding:14px;font:13px/1.7 var(--mono);outline-offset:5px}input[type=file]{max-width:100%;color:var(--muted)}input::file-selector-button{font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 13px;background:#fcfdfb;color:var(--ink);margin-right:12px;cursor:pointer}#account-identity{overflow-wrap:anywhere}.tag{display:inline-block;padding:3px 8px;border-radius:5px;background:#f0f3ef;color:#6d7b73;margin-left:6px;font-size:11px}pre{background:#f3f6f0;border:1px solid var(--line);border-radius:8px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.7 var(--mono)}.field-label{display:block;font-size:12px;color:var(--muted);margin-bottom:8px}@media(max-width:900px){main{padding:26px 20px}}@media(max-width:520px){header{padding:0 20px;height:auto;min-height:62px;flex-wrap:wrap;gap:8px}.brand{font-size:12px}nav{gap:16px;font-size:12px;min-height:44px}h1{font-size:26px}.panel{padding:16px}.row{align-items:flex-start}textarea{font-size:12px}}
-</style>
+    :root {
+      color-scheme: light;
+      --canvas: #f3f5fa;
+      --surface: #fff;
+      --ink: #172340;
+      --muted: #52617d;
+      --accent: #344aab;
+      --tint: #e5eafd;
+      --line: #d9dfed;
+      --control: #aab6cf;
+      --error: #992c40;
+      --mono: ui-monospace, "SF Mono", Consolas, monospace;
+      --gutter: clamp(1rem, 4vw, 3rem);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      background: var(--canvas);
+      color: var(--ink);
+      font: 400 1rem/1.6 "Avenir Next", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    }
+
+    h1, h2, h3, p { margin: 0; }
+    a { color: inherit; text-decoration: none; }
+    button, input, textarea { font: inherit; }
+    :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+
+    .shell {
+      width: min(100%, 78rem);
+      margin-inline: auto;
+      padding-inline: var(--gutter);
+    }
+
+    .site-header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .topbar {
+      min-height: 4.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+    }
+
+    .brand, .site-nav, .site-nav a {
+      display: flex;
+      align-items: center;
+    }
+
+    .brand { gap: 0.625rem; font-weight: 700; white-space: nowrap; }
+    .brand-mark {
+      display: grid;
+      place-items: center;
+      width: 2rem;
+      height: 2rem;
+      border-radius: 0.5rem;
+      background: var(--accent);
+      color: var(--surface);
+      font: 1.125rem system-ui, sans-serif;
+    }
+
+    .site-nav { align-self: stretch; gap: clamp(0.75rem, 3vw, 1.875rem); }
+    .site-nav a {
+      position: relative;
+      min-height: 2.75rem;
+      color: var(--muted);
+      font-size: 0.875rem;
+      white-space: nowrap;
+    }
+
+    .site-nav a:hover, .site-nav a[aria-current] { color: var(--accent); }
+    .site-nav a[aria-current] { font-weight: 700; }
+    .site-nav a[aria-current]::after {
+      position: absolute;
+      inset: auto 0 0;
+      height: 3px;
+      background: var(--accent);
+      border-radius: 3px 3px 0 0;
+      content: "";
+    }
+
+    main { padding-block: clamp(1.25rem, 4vw, 2.75rem) 3rem; }
+    .intro {
+      background: var(--tint);
+      border: 1px solid #d5defa;
+      border-radius: 1.25rem;
+      padding: clamp(1.25rem, 4vw, 2.875rem);
+    }
+
+    h1 {
+      font-size: clamp(2rem, 5vw, 3.125rem);
+      font-weight: 750;
+      line-height: 1.15;
+      letter-spacing: -0.035em;
+    }
+
+    .intro p { margin-top: 0.75rem; max-width: 33em; color: var(--muted); }
+
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 1.5rem;
+      margin-top: clamp(1.5rem, 4vw, 2.5rem);
+    }
+
+    .connection, .tools {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+
+    .group-title { margin: 0 0 0.75rem; font-size: 1.125rem; font-weight: 700; }
+    .panel {
+      min-width: 0;
+      padding: clamp(1rem, 2.4vw, 1.625rem);
+      border: 1px solid var(--line);
+      border-radius: 0.875rem;
+      background: var(--surface);
+    }
+
+    #cookies, .editor {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+    }
+
+    .editor textarea { flex: 1 0 auto; }
+    #authorize { flex: 1; margin-top: 1rem; }
+    .panel:target { scroll-margin-top: 0.75rem; }
+    .panel:target h3 { color: var(--accent); }
+    .panel h3 { font-size: 1.125rem; font-weight: 700; line-height: 1.35; }
+    .panel p, .hint, .status { font-size: 0.875rem; color: var(--muted); }
+    .panel p { margin-top: 0.375rem; }
+    .panel form, .editor { margin-top: 1rem; }
+
+    .field-label {
+      display: block;
+      margin-bottom: 0.375rem;
+      font-size: 0.875rem;
+      font-weight: 650;
+    }
+
+    input:not([type="file"]), textarea {
+      width: 100%;
+      min-width: 0;
+      min-height: 2.75rem;
+      border: 1px solid var(--control);
+      border-radius: 0.5rem;
+      background: #fafbff;
+      color: var(--ink);
+      padding: 0.625rem 0.75rem;
+    }
+
+    input::placeholder, textarea::placeholder { color: var(--muted); opacity: 1; }
+    textarea {
+      display: block;
+      min-height: 9rem;
+      resize: vertical;
+      font: 0.875rem/1.6 var(--mono);
+    }
+
+    button, input::file-selector-button {
+      min-height: 2.75rem;
+      padding: 0.5rem 0.875rem;
+      border: 1px solid var(--control);
+      border-radius: 0.5rem;
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 0.875rem;
+      font-weight: 650;
+      cursor: pointer;
+    }
+
+    button:hover, input::file-selector-button:hover { background: var(--canvas); }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    .primary { background: var(--accent); border-color: var(--accent); color: var(--surface); }
+    .primary:hover { background: #283a8e; }
+
+    .field-row, .actions {
+      display: flex;
+      gap: 0.625rem;
+      min-width: 0;
+    }
+
+    .field-row input { flex: 1 1 0; }
+    .field-row button { flex: 0 0 auto; }
+    .actions { flex-wrap: wrap; margin-top: 0.75rem; }
+
+    .import-actions { align-items: center; justify-content: space-between; }
+    input[type="file"] {
+      flex: 1 1 14rem;
+      width: 100%;
+      min-width: 0;
+      min-height: 2.75rem;
+      color: var(--muted);
+      font-size: 0.875rem;
+    }
+
+    input::file-selector-button { margin-right: 0.625rem; }
+    .hint { display: block; margin-top: 0.75rem; }
+    code { font: 0.86em var(--mono); overflow-wrap: anywhere; }
+
+    .account-result {
+      margin-top: 1rem;
+      padding: 0.875rem;
+      border-radius: 0.625rem;
+      background: var(--canvas);
+      overflow-wrap: anywhere;
+    }
+
+    .account-result form {
+      margin-top: 0.75rem;
+      padding-top: 0.75rem;
+      border-top: 1px solid var(--line);
+    }
+
+    .badges { display: flex; flex-wrap: wrap; gap: 0.375rem; margin-top: 0.5rem; }
+    .tag {
+      padding: 0.125rem 0.5rem;
+      border-radius: 0.375rem;
+      background: var(--tint);
+      color: #2d4195;
+      font-size: 0.8125rem;
+    }
+
+    .status {
+      display: block;
+      margin: 0.75rem 0 0;
+      overflow-wrap: anywhere;
+    }
+
+    pre.status {
+      padding: 0.75rem;
+      border: 1px solid var(--line);
+      border-radius: 0.5rem;
+      background: var(--canvas);
+      color: var(--ink);
+      font: 0.875rem/1.6 var(--mono);
+      white-space: pre-wrap;
+    }
+
+    textarea[aria-invalid="true"] { border-color: var(--error); }
+    pre.status[data-error] { color: var(--error); }
+
+    @media (max-width: 54rem) {
+      .workspace { grid-template-columns: minmax(0, 1fr); }
+    }
+
+    @media (max-width: 40rem) {
+      .topbar { min-height: 3.5rem; }
+      textarea { font-size: 1rem; }
+    }
+
+    @media (max-width: 30rem) {
+      .field-row { flex-direction: column; }
+      .field-row input { flex: auto; }
+      .actions > button { flex: 1 1 auto; }
+    }
+  </style>
 </head>
-<body><header><a class="brand" href="/console"><b>𝕏</b> BOT <span style="font-weight:400;color:#87968c">/</span> WORKSPACE</a><nav aria-label="主导航"><a href="/console">控制台</a><a href="/cookies" aria-current="page">账号设置</a></nav></header><main>
-  <div class="intro"><p class="eyebrow">WORKSPACE / ACCOUNT SETTINGS</p>
-  <h1>X 账号授权与 Cookie 导入</h1>
-  <p>先通过 X OAuth 授权账号，再导入对应账号的浏览器 Cookie。</p></div>
+<body>
+  <header class="site-header">
+    <div class="shell topbar">
+      <a class="brand" href="/console"><span class="brand-mark" aria-hidden="true">𝕏</span> X Bot</a>
+      <nav class="site-nav" aria-label="主导航">
+        <a href="/console">控制台</a>
+        <a href="/cookies" aria-current="page">账号设置</a>
+      </nav>
+    </div>
+  </header>
 
-  <section class="panel">
-    <h2>1. 授权账号</h2>
-    <p>在 X 登录并确认授权。每个账号需要分别授权。</p>
-    <form method="post" action="/oauth/start"><button class="primary" type="submit">前往 X 授权</button></form>
-  </section>
-
-  <section class="panel">
-  <h2>2. 已授权账号</h2>
-  <form id="account-lookup" class="row">
-    <label for="username">X 用户名</label>
-    <input id="username" name="username" placeholder="@username" pattern="@?[A-Za-z0-9_]{1,15}" maxlength="16" autocomplete="off" required>
-    <button class="primary" type="submit">检查浏览器状态</button>
-  </form>
-  <div id="lookup-status" class="row" role="status" hidden></div>
-  <div id="account-result" hidden>
-    <div class="row"><strong id="account-identity"></strong><span id="account-badges"></span></div>
-    <form id="pin-form" class="row">
-      <label for="pin">XChat PIN</label>
-      <input id="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="四位数字" required>
-      <button id="pin-save" type="submit">保存 PIN</button>
-      <button id="pin-remove" type="button" hidden>移除 PIN</button>
-      <small id="pin-status" role="status"></small>
-    </form>
-  </div>
-
-  </section>
-  <section class="panel">
-  <h2>3. 批量导入 Cookie</h2>
-  <p>单账号：直接粘贴 Chrome 扩展导出的完整 cookie 数组，会自动从 <code>twid</code> 读取账号 ID。多账号：用 <code>[{ "accountId": "...", "cookie": [...] }]</code> 包装。</p>
-  <label class="field-label" for="payload">Cookie JSON</label>
-  <textarea id="payload" spellcheck="false">[
-  { "domain": ".x.com", "name": "auth_token", "value": "...", "httpOnly": true },
-  { "domain": ".x.com", "name": "twid", "value": "u%3D1234567890" },
-  { "domain": ".x.com", "name": "ct0", "value": "..." }
-]</textarea>
-  <div class="row">
-    <input type="file" id="file" aria-label="选择 Cookie 文件" accept=".json,.txt,application/json,text/plain">
-    <button class="primary" id="import">导入 Cookie</button>
-    <small>Cookie 仅用于浏览器登录，不代替 OAuth 授权。</small>
-  </div>
-  <pre id="result" role="status" aria-live="polite" hidden></pre>
-
-  </section>
-  <section class="panel">
-    <h2>比特浏览器窗口与登录</h2>
-    <p>每次输入一个 X 账号，第三项填写验证器密钥。创建会把凭据保存到一个新的比特窗口。测试登录使用临时窗口。</p>
-    <form id="login-test-form" method="post" autocomplete="off">
-      <label class="field-label" for="login-test-input">用户名----密码----2FA密钥</label>
-      <div class="row">
-        <input id="login-test-input" type="password" autocomplete="off" spellcheck="false" maxlength="2048" size="42" required>
-        <button type="submit" value="test">测试登录</button>
-        <button class="primary" type="submit" value="create">创建比特窗口</button>
+  <main class="shell">
+    <div class="intro">
+      <div>
+        <h1>X 账号设置</h1>
+        <p>导入 Cookie 后，即可在控制台用 Playwright 启动账号。</p>
       </div>
-    </form>
-    <pre id="login-test-status" role="status" aria-live="polite" hidden></pre>
-  </section>
-</main>
+    </div>
+
+    <div class="workspace">
+      <section class="connection" aria-labelledby="connection-title">
+        <h2 class="group-title" id="connection-title">连接账号</h2>
+
+        <section class="panel" id="cookies" aria-labelledby="cookies-title" tabindex="-1">
+          <h3 id="cookies-title">批量导入 Cookie</h3>
+          <p id="cookie-format">单账号可粘贴或上传 Chrome 扩展导出的完整 Cookie 数组，系统会从 <code>twid</code> 识别账号。批量导入使用 <code>[{ "accountId": "...", "cookie": [...] }]</code>。新账号的 Cookie 如果缺少 <code>twid</code>，请额外填写 <code>username</code>。</p>
+          <div class="editor">
+            <label class="field-label" for="payload">Cookie JSON</label>
+            <textarea id="payload" placeholder="粘贴 Cookie JSON，或在下方选择文件" spellcheck="false" autocapitalize="off" autocomplete="off" aria-describedby="cookie-format cookie-hint" aria-errormessage="result"></textarea>
+            <div class="actions import-actions">
+              <input type="file" id="file" aria-label="选择 Cookie 文件" accept=".json,.txt,application/json,text/plain">
+              <button class="primary" id="import" type="button">导入 Cookie</button>
+            </div>
+            <small class="hint" id="cookie-hint">Cookie 导入后，到控制台启动账号。</small>
+            <pre id="result" class="status" role="status" hidden></pre>
+          </div>
+        </section>
+      </section>
+
+      <section class="tools" aria-labelledby="tools-title">
+        <h2 class="group-title" id="tools-title">账号工具</h2>
+
+        <section class="panel" aria-labelledby="lookup-title">
+          <h3 id="lookup-title">查询账号</h3>
+          <p>查询浏览器状态和 Cookie 导入情况，管理 XChat PIN。</p>
+          <form id="account-lookup">
+            <label class="field-label" for="username">X 用户名</label>
+            <div class="field-row">
+              <input id="username" name="username" placeholder="@username" pattern="@?[A-Za-z0-9_]{1,15}" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" required>
+              <button class="primary" type="submit">检查浏览器状态</button>
+            </div>
+          </form>
+          <div id="lookup-status" class="status" role="status" hidden></div>
+          <div id="account-result" class="account-result" hidden>
+            <strong id="account-identity"></strong>
+            <div class="badges" id="account-badges"></div>
+            <form id="pin-form">
+              <label class="field-label" for="pin">XChat PIN</label>
+              <div class="field-row">
+                <input id="pin" type="password" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" placeholder="四位数字" required>
+                <button id="pin-save" type="submit">保存 PIN</button>
+                <button id="pin-remove" type="button" hidden>移除 PIN</button>
+              </div>
+              <small id="pin-status" class="status" role="status"></small>
+            </form>
+          </div>
+        </section>
+
+        <section class="panel" id="authorize" aria-labelledby="authorize-title" tabindex="-1">
+          <h3 id="authorize-title">OAuth 授权（可选）</h3>
+          <p>如需使用 X API，请授权对应账号，并在控制台设置中启用 X API。</p>
+          <form method="post" action="/oauth/start">
+            <button type="submit">前往 X 授权</button>
+          </form>
+        </section>
+      </section>
+    </div>
+  </main>
 <script>
   const headers = { 'X-Local-Request': '1' };
 
   const $ = (id) => document.getElementById(id);
   const lookupForm = $('account-lookup');
   const lookupButton = lookupForm.querySelector('button');
-  const browserStates = {
-    open: '比特窗口已打开', closed: '比特窗口已关闭', unavailable: '比特 API 暂不可用',
-    unassigned: '暂无专用窗口', unbound: '未绑定比特窗口',
-  };
   let selectedAccount;
 
   function showPinStatus(hasPin, blocked = false) {
@@ -103,9 +376,8 @@ h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px so
       if (!response.ok) throw new Error(account.error || '查询失败');
       $('account-identity').textContent = `${account.user.name} (@${account.user.username}) · ID ${account.user.id}`;
       const labels = [
-        (account.scope || '').split(/\s+/).includes('follows.write') ? '已授权关注' : '缺少关注权限',
+        account.authorized ? '已授权 X API' : '使用 Playwright',
         account.hasCookie ? '已导入 Cookie' : '无 Cookie',
-        browserStates[account.windowStatus],
         account.invalid ? '已失效（封禁）' : account.browserReady || account.chromeReady ? '浏览器已就绪' : null,
       ];
       const tags = labels.filter(Boolean).map(label => {
@@ -151,15 +423,34 @@ h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px so
   });
   $('pin-remove').addEventListener('click', () => savePin(null));
 
+  const cookieInput = $('payload');
+  const cookieResult = $('result');
+
+  function showCookieResult(message, isError = false) {
+    cookieResult.hidden = false;
+    cookieResult.toggleAttribute('data-error', isError);
+    cookieResult.textContent = message;
+  }
+
+  function clearCookieError() {
+    if (!cookieInput.hasAttribute('aria-invalid')) return;
+    cookieInput.removeAttribute('aria-invalid');
+    cookieResult.hidden = true;
+  }
+
   async function importCookies() {
-    const button = document.querySelector('#import');
-    const result = document.querySelector('#result');
+    const button = $('import');
     let payload;
-    try { payload = JSON.parse(document.querySelector('#payload').value); }
-    catch { alert('内容不是有效 JSON'); return; }
+    try {
+      payload = JSON.parse(cookieInput.value);
+    } catch {
+      cookieInput.setAttribute('aria-invalid', 'true');
+      showCookieResult(cookieInput.value.trim() ? 'Cookie 内容不是有效的 JSON，请检查格式。' : '请粘贴 Cookie JSON 或选择文件。', true);
+      cookieInput.focus();
+      return;
+    }
     button.disabled = true;
-    result.hidden = false;
-    result.textContent = '正在导入……';
+    showCookieResult('正在导入……');
     try {
       const response = await fetch('/api/cookies/import', {
         method: 'POST',
@@ -169,45 +460,28 @@ h2{font-size:16px;margin:0 0 10px}.intro{margin-bottom:28px}.panel{border:1px so
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || '导入失败');
       const lines = data.results.map((item) => `${item.ok ? 'OK' : 'FAIL'} ${item.username || item.accountId || ''}${item.ok ? ` · ${item.cookies} 个 cookie` : ` · ${item.error}`}`);
-      result.textContent = `成功 ${data.imported} 个，失败 ${data.failed} 个\n\n${lines.join('\n')}`;
+      showCookieResult(`成功 ${data.imported} 个，失败 ${data.failed} 个\n\n${lines.join('\n')}`, data.failed > 0);
       if (selectedAccount) await lookupAccount(selectedAccount.username);
     } catch (error) {
-      result.textContent = `导入失败：${error.message}`;
+      showCookieResult(`导入失败：${error.message}`, true);
     } finally {
       button.disabled = false;
     }
   }
 
-  document.querySelector('#import').addEventListener('click', importCookies);
-  document.querySelector('#file').addEventListener('change', async (event) => {
-    const file = event.target.files && event.target.files[0];
-    if (file) document.querySelector('#payload').value = await file.text();
-  });
-
-  $('login-test-form').addEventListener('submit', async (event) => {
-    event.preventDefault();
-    const buttons = [...event.currentTarget.querySelectorAll('button[type="submit"]')];
-    const create = event.submitter?.value === 'create';
-    const input = $('login-test-input');
-    const status = $('login-test-status');
-    if (buttons.some(button => button.disabled)) return;
-    buttons.forEach(button => { button.disabled = true; });
-    status.hidden = false;
-    status.textContent = create ? '正在创建比特窗口……' : '正在启动临时窗口并测试登录……';
+  $('import').addEventListener('click', importCookies);
+  cookieInput.addEventListener('input', clearCookieError);
+  $('file').addEventListener('change', async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
     try {
-      const body = JSON.stringify({ credentials: input.value });
-      input.value = '';
-      const response = await fetch(create ? '/api/browser/create-window' : '/api/browser/login-test', {
-        method: 'POST',
-        headers: { ...headers, 'Content-Type': 'application/json' },
-        body,
-      });
-      const result = await response.json();
-      status.textContent = [result.message || result.error || '请求失败', result.name, result.id, result.cleanupWarning].filter(Boolean).join('\n');
+      cookieInput.value = await file.text();
+      clearCookieError();
     } catch {
-      status.textContent = create ? '创建请求失败，请检查本地服务和比特窗口列表。' : '登录测试请求失败，请检查本地服务。';
-    } finally {
-      buttons.forEach(button => { button.disabled = false; });
+      showCookieResult('无法读取 Cookie 文件，请重新选择。', true);
     }
   });
-</script></body></html>
+
+</script>
+</body>
+</html>

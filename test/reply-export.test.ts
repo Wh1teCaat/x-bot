@@ -2,10 +2,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { parseReplyCount, bestPost, panelAction, scanAndExport } from '../scripts/replies/reply-export.ts';
+import { parseReplyCount, bestPost, findBloggerPosts, panelAction, scanAndExport } from '../scripts/replies/reply-export.ts';
 import { chromium } from 'playwright';
 import { bindTaskPage, getTaskPage } from '../scripts/browser/task-pages.ts';
 import { getCollectorPage } from '../scripts/replies/reply-export.ts';
+import { waitForXPageContent, XPageLogoTimeout } from '../scripts/browser/x-page-logo.ts';
 
 test('main page stays bound while listener tabs are reordered, navigated and reselected', { skip: process.env.XBOT_BROWSER_TEST !== '1' }, async () => {
   const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
@@ -36,10 +37,59 @@ test('main page stays bound while listener tabs are reordered, navigated and res
   } finally { await browser.close(); }
 });
 
+test('collects the timeline while the notification tab is active', { skip: process.env.XBOT_BROWSER_TEST !== '1', timeout: 15000 }, async () => {
+  const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const browser = await chromium.launch({ headless: true, executablePath });
+  try {
+    const context = await browser.newContext();
+    await context.route('https://x.com/author', route => route.fulfill({
+      contentType: 'text/html',
+      body: `<main style="min-height:3000px"><article data-testid="tweet"></article>
+        <article data-testid="tweet"><a href="/author/status/101"><time>today</time></a><button data-testid="reply">2</button></article>
+        </main><script>
+          addEventListener('scroll', () => {
+            const main = document.querySelector('main');
+            for (let id = 102; id <= 110; id++) main.insertAdjacentHTML('beforeend',
+              '<article data-testid="tweet"><a href="/author/status/' + id + '"><time>today</time></a><button data-testid="reply">3</button></article>');
+          }, { once: true });
+        </script>`,
+    }));
+    const main = await context.newPage();
+    const notifications = await context.newPage();
+    await notifications.bringToFront();
+    const posts = await findBloggerPosts(main, 'author');
+    assert.equal(posts.length, 10);
+    assert.deepEqual(posts[0], { url: 'https://x.com/author/status/101', replies: 2 });
+    assert.equal(posts.at(-1)?.url, 'https://x.com/author/status/110');
+  } finally { await browser.close(); }
+});
+
 test('parses visible reply counts and rejects unrecognized text', () => {
   for (const [input, expected] of [['', 0], ['1,234', 1234], ['1.9K', 1900], ['2M', 2000000], ['3万', 30000], ['45 replies', 45], ['unavailable', null]]) {
     assert.equal(parseReplyCount(input), expected);
   }
+});
+
+test('recognizes a stuck X logo only after content times out', { skip: process.env.XBOT_BROWSER_TEST !== '1' }, async () => {
+  const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const browser = await chromium.launch({ headless: true, executablePath });
+  try {
+    const page = await browser.newPage();
+    await page.route('https://x.com/**', route => route.fulfill({
+      contentType: 'text/html', body: '<div id="placeholder"><svg aria-label="X" width="24" height="24"></svg></div>',
+    }));
+    await page.goto('https://x.com/home');
+    const main = page.getByTestId('primaryColumn');
+    await assert.rejects(waitForXPageContent(page, main, 50), XPageLogoTimeout);
+    await page.evaluate(() => {
+      const content = document.createElement('main');
+      content.dataset.testid = 'primaryColumn';
+      content.textContent = 'Timeline';
+      document.body.append(content);
+    });
+    await waitForXPageContent(page, main, 50);
+    await assert.rejects(waitForXPageContent(page, page.getByTestId('tweet'), 50), { name: 'TimeoutError' });
+  } finally { await browser.close(); }
 });
 
 test('chooses the first highest count and ignores unreadable counts', () => {
@@ -73,7 +123,7 @@ test('retries one finished empty scan while a different post result cannot be re
     const page = {
       context: () => context, waitForTimeout: async () => {}, bringToFront: async () => {},
       goto: async () => { navigations++; },
-      locator: () => ({ first: () => ({ innerText: async () => '', getAttribute: async () => '20 replies' }) }),
+      locator: () => ({ first: () => ({ waitFor: async () => {}, innerText: async () => '', getAttribute: async () => '20 replies' }) }),
     };
     await assert.rejects(scanAndExport(page, post), code === '123' ? /未捕获回复.*end_of_list/ : /已有其他帖子任务/);
     const expected = code === '123' ? 2 : 1;

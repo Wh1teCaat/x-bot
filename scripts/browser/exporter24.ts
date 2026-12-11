@@ -1,11 +1,12 @@
 import '../../src/runtime-config.ts';
 /** 使用 exporter24 扩展的搜索页读取用户的关注/粉丝数。 */
-import type { BrowserContext, Download, Page } from 'playwright';
+import type { BrowserContext, Download, Page, Response as PlaywrightResponse } from 'playwright';
 import { mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { profileCountsFromText, type ProfileCounts } from '../replies/profile-counts.ts';
 import { ExporterTransientError } from './exporter-retry.ts';
 import { actionDelay, pageAction } from './action-delay.ts';
+import { xExtensionProfileResponse } from './x-task-response.ts';
 
 export const EXPORTER24_EXTENSION_ID =
   process.env.X_EXPORTER24_EXTENSION_ID || 'ebcejikneofoobengkjlojmbohgjacne';
@@ -122,7 +123,7 @@ export async function ensureExporter24Auth(
 }
 
 /** 在已有浏览器上下文里打开 exporter24 页面；未安装时返回 null。 */
-export async function openExporter24(context: BrowserContext, options: { throwOnLoadedError?: boolean } = {}): Promise<Page | null> {
+export async function openExporter24(context: BrowserContext): Promise<Page | null> {
   let page: Page | undefined;
   let loaded = false;
   try {
@@ -132,12 +133,10 @@ export async function openExporter24(context: BrowserContext, options: { throwOn
       timeout: 10000,
     }), page);
     loaded = true;
-    await ensureExporter24Auth(page);
     await page.locator('input').first().waitFor({ state: 'visible', timeout: 10000 });
     return page;
   } catch (error) {
     if (page) await pageAction(() => page.close()).catch(() => {});
-    if (loaded && options.throwOnLoadedError) throw error;
     // 文件存在并不代表 Chrome 已加载扩展；保留导航失败信息以便检查禁用或注册异常。
     console.warn(`exporter24 ${loaded ? '页面不可用' : '扩展页无法打开（可能未加载或被 Chrome 禁用）'}：${error instanceof Error ? error.message : error}`);
     return null;
@@ -150,13 +149,12 @@ async function readCountsOnce(
   guard: () => void | Promise<void>,
 ): Promise<ProfileCounts> {
   await guard();
-  await pageAction(() => page.bringToFront(), page);
   const input = page.locator('input').first();
   await pageAction(() => input.fill(''), page);
   await pageAction(() => input.fill(username), page);
   await pageAction(() => input.press('Enter'), page);
   // 等结果卡片切换到当前用户名，避免读到上一个用户的旧计数。
-  await page.getByText(new RegExp(`@${username}\\b`, 'i')).first().waitFor({ state: 'visible', timeout: 10000 }).catch(() => {});
+  await page.getByText(new RegExp(`@${username}\\b`, 'i')).first().waitFor({ state: 'visible', timeout: 10000 });
   const followers = page.getByRole('button', { name: /^Followers:/ }).first();
   const following = page.getByRole('button', { name: /^Following:/ }).first();
   await Promise.race([
@@ -177,7 +175,7 @@ async function readCountsOnce(
 
 /**
  * 在 exporter24 搜索框输入用户名并读取结果卡片上的两个计数。
- * 扩展未登录或查询失败时会抛出错误；调用者决定是否回退。
+ * 只使用扩展公开搜索；查询失败时由调用者决定是否回退。
  */
 export async function readExporter24Counts(
   page: Page,
@@ -185,14 +183,26 @@ export async function readExporter24Counts(
   guard: () => void | Promise<void> = () => {},
 ): Promise<ProfileCounts> {
   if (!/^[A-Za-z0-9_]{1,15}$/.test(username)) throw new Error('用户名无效');
-  await ensureExporter24Auth(page, guard);
+  const context = page.context();
+  let failure: ExporterTransientError | undefined;
+  const onResponse = (response: PlaywrightResponse) => {
+    const status = response.status();
+    if (status !== 429 && status < 500) return;
+    try {
+      const operation = xExtensionProfileResponse(response, EXPORTER24_EXTENSION_ID);
+      if (operation) failure = new ExporterTransientError(`exporter24 用户查询返回 HTTP ${status}（${operation}）`, undefined, status);
+    } catch { /* CDP 断开时可能没有请求来源。 */ }
+  };
+  context.on('response', onResponse);
   try {
-    return await readCountsOnce(page, username, guard);
+    const counts = await readCountsOnce(page, username, guard);
+    if (failure) throw failure;
+    return counts;
   } catch (error) {
-    // 搜索过程中才弹出 5 星评价/登录门槛时，登录后重试一次当前用户。
-    if (!await readExporter24Gate(page)) throw error;
-    await ensureExporter24Auth(page, guard);
-    return readCountsOnce(page, username, guard);
+    await guard();
+    throw failure ?? error;
+  } finally {
+    context.off('response', onResponse);
   }
 }
 

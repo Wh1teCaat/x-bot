@@ -1,35 +1,33 @@
 import '../../src/runtime-config.ts';
-import { xApiEnabled } from '../../src/runtime-config.ts';
-/** 长时 loop：启动 mirror 子进程监听，执行初始 loop，并持续处理延迟回复任务。 */
+import { xAccountApiEnabled } from '../../src/runtime-config.ts';
+/** 长时 loop：启动关注和消息监听，执行初始采集并调度粉丝续抓和延迟回复采集。 */
 
 import { stopProcessTree } from '../../src/process-stop.ts';
 import { monitorProcess } from '../../src/runtime-monitor.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { join, resolve } from 'node:path';
-import { cp, rm } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { FollowerCheckpoints, FOLLOWER_INTERVAL_MS } from '../browser/follower-batch.ts';
-import { EXPORTER24_EXTENSION_ID } from '../browser/exporter24.ts';
 import { AccountStore } from '../../src/account-store.ts';
 import { MirrorStore } from '../../src/mirror-store.ts';
-import { resolveFlowTarget } from './flow-target.ts';
+import { resolveFlowTarget, verifyRequestedTargetId } from './flow-target.ts';
 import { discoverFashionTarget, parseFashionQueries } from '../clone_user/fashion-target.ts';
 import { planFollowerRecovery, supersedeFollowerAttempts } from './follower-recovery.ts';
 import { followerBatchFailure, nextFollowerBrowserRetry, FOLLOWER_BROWSER_MAX_RETRIES } from './follower-schedule-retry.ts';
-import { ensureBitBinding } from '../browser/bitbrowser-binding.ts';
 import { LocalFollowClient } from '../follow/api-follow.ts';
-import { X_API_CREDITS_EXIT } from '../../src/x-api-circuit.ts';
 import { withBrowserAccountTask } from '../browser/browser-account-task.ts';
 import { readBrowserProfile } from '../browser/browser-profile.ts';
 import { discoverBrowserFashionTarget } from '../clone_user/browser-fashion-target.ts';
 import { XPageCircuit } from '../browser/x-page-circuit.ts';
 import { xPageScope } from '../browser/x-page-scope.ts';
+import { XPageLogoTimeout } from '../browser/x-page-logo.ts';
+import { sharedBrowserPort, startSharedBrowser } from '../browser/shared-browser.ts';
 
 const raw = process.argv.slice(2);
 const accountId = raw[0];
 if (!/^\d{1,19}$/.test(accountId || '')) {
-  console.error('用法：npm run loop -- <账号数字ID> [--target <博主用户名>] [--clone] [--cookie <文件>] [--language ar] [--evaluate] [--post <帖子链接>] [--resume <任务ID>] [--loop-only] [--mirror-once|--no-mirror] [--confirm-follow] [--check-only]');
+  console.error('用法：npm run loop -- <账号数字ID> [--target <博主用户名>] [--clone] [--cookie <文件>] [--language ar] [--evaluate] [--post <帖子链接>] [--resume <任务ID>] [--loop-only] [--confirm-follow] [--check-only]');
   process.exit(1);
 }
 const telemetry = monitorProcess(accountId, 'flow');
@@ -39,7 +37,6 @@ let cookiePath: string | undefined;
 let language: 'ar' | undefined;
 let postUrl: string | undefined;
 let evaluate = false;
-let mirror: 'continuous' | 'once' | 'none' = 'continuous';
 let checkOnly = false;
 let yes = false;
 let confirmFollow = false;
@@ -56,8 +53,11 @@ for (let index = 1; index < raw.length; index++) {
   if (key === '--followers-only') { followersOnly = true; continue; }
   if (key === '--clone') { copyProfile = true; continue; }
   if (key === '--loop-only') { loopOnly = true; continue; }
-  if (key === '--mirror-once') { mirror = 'once'; continue; }
-  if (key === '--no-mirror') { mirror = 'none'; continue; }
+  if (key === '--no-mirror') continue; // 兼容旧命令；镜像发帖由独立命令启动。
+  if (key === '--mirror-once') {
+    console.error('单次镜像回填请运行 npm run mirror -- <目标用户名> <发帖账号数字ID> --backfill-only');
+    process.exit(1);
+  }
   const value = raw[++index];
   if (!value) { console.error(`${key} 缺少值`); process.exit(1); }
   if (key === '--resume') resumeId = value;
@@ -79,31 +79,14 @@ const readAccount = () => {
   try { return store.getByUuid(accountId); }
   finally { store.close(); }
 };
-let account = readAccount();
-if (!account) { console.error(`未找到账号 ${accountId}，请先完成 X 授权`); process.exit(1); }
+const account = readAccount();
+if (!account) { console.error(`未找到账号 ${accountId}，请先导入 Cookie`); process.exit(1); }
 if (account.invalid) { console.error('X 账号已被封禁，跳过启动。'); telemetry.finish('suspended'); process.exit(1); }
-const bitBinding = await ensureBitBinding(accountId, dataDir, cookiePath);
+const useApi = xAccountApiEnabled(account);
 const loginEnv = { ...process.env, ...(cookiePath ? { X_COOKIE_FILE: resolve(cookiePath) } : {}) };
-/** 粉丝常驻 loop 用独立资料：首次启动时从主资料复制（必须没有 Chrome 占用）。 */
-async function ensureFollowerProfile() {
-  if (bitBinding) return;
-  const source = join(dataDir, 'browser-profiles', accountId);
-  const destination = `${source}-follow`;
-  if (existsSync(destination)) return;
-  console.log('首次启动：复制账号资料给粉丝常驻 loop（Chrome 必须全部关闭）……');
-  await cp(source, destination, { recursive: true, verbatimSymlinks: true });
-  for (const name of [
-    `chrome-extension_${EXPORTER24_EXTENSION_ID}_0.indexeddb.leveldb`,
-    `chrome-extension_${EXPORTER24_EXTENSION_ID}_0.indexeddb.blob`,
-  ]) await rm(join(destination, 'Default', 'IndexedDB', name), { recursive: true, force: true });
-  console.log(`粉丝资料已生成：${destination}`);
-}
 let stopping = false;
-let mirrorChild: ChildProcess | null = null;
-let outboxChild: ChildProcess | null = null;
-let activityChild: ChildProcess | null = null;
+let browserHost: ReturnType<typeof startSharedBrowser> | undefined;
 let activityRestartTimer: ReturnType<typeof setTimeout> | null = null;
-let restartTimer: ReturnType<typeof setTimeout> | null = null;
 let replyChild: ChildProcess | null = null;
 let replyTimer: ReturnType<typeof setInterval> | null = null;
 let mirrorStore: MirrorStore | null = null;
@@ -114,10 +97,10 @@ const stop = (status = 'stopped') => {
   if (stopTask) return stopTask;
   stopping = true;
   telemetry.finish(status);
-  if (restartTimer) clearTimeout(restartTimer);
   if (activityRestartTimer) clearTimeout(activityRestartTimer);
   if (replyTimer) clearInterval(replyTimer);
-  stopTask = stopProcessTree(process.pid, false).finally(() => resolveStop?.());
+  stopTask = stopProcessTree(process.pid, false, { exclude: browserHost?.pid })
+    .finally(() => browserHost?.close()).finally(() => resolveStop?.());
   return stopTask;
 };
 const stopOnSignal = () => { void stop().then(() => process.exit(0), error => { console.error(error); process.exit(1); }); };
@@ -131,21 +114,38 @@ if (checkOnly) {
   process.exit();
 }
 
-if (bitBinding.needsAuthorization) {
-  console.log('首次使用该比特窗口，先检查 X 登录和插件授权。');
-  const code = await run(['scripts/loop/login-and-run.ts', accountId, '--check-only'], loginEnv);
-  if (code !== 0) { console.error('比特窗口授权检查失败，账号任务未启动。'); await stop('failed'); process.exit(code); }
+if (!sharedBrowserPort(accountId)) {
+  telemetry.stage('准备账号共享浏览器', 'waiting');
+  browserHost = startSharedBrowser(accountId, loginEnv);
+  try {
+    const browserEnv = await browserHost.ready;
+    Object.assign(process.env, browserEnv);
+    Object.assign(loginEnv, browserEnv);
+  } catch (error) {
+    if (stopping) { await stop(); process.exit(0); }
+    console.error(error instanceof Error ? error.message : String(error));
+    await stop(readAccount()?.invalid ? 'suspended' : 'failed');
+    process.exit(1);
+  }
+  void browserHost.closed.then(async () => {
+    if (stopping) return;
+    console.error('账号共享浏览器已退出，本次任务停止，断点和队列保留。');
+    await stop('failed');
+    process.exit(1);
+  }).catch(error => { console.error(error.message); });
 }
 
 telemetry.stage('选择目标博主');
-let chosenTarget = target;
+let resolvedTarget: string;
 try {
+  let chosenTarget = target;
   if (!account.cloned && !(loopOnly && target)) chosenTarget = await chooseTarget(account.id);
+  resolvedTarget = resolveFlowTarget(account, chosenTarget);
 } catch (error) {
   console.error(error instanceof Error ? error.message : String(error));
+  await stop('failed');
   process.exit(1);
 }
-let resolvedTarget = resolveFlowTarget(account, chosenTarget);
 let resumeFollower = false;
 if (resumeId && existsSync(resolve(dataDir, 'loop.sqlite'))) {
   const db = new DatabaseSync(resolve(dataDir, 'loop.sqlite'), { readOnly: true });
@@ -154,66 +154,47 @@ if (resumeId && existsSync(resolve(dataDir, 'loop.sqlite'))) {
     if (row) resumeFollower = row.stage === 'followers-export' || JSON.parse(String(row.state)).phase === 'followers';
   } finally { db.close(); }
 }
-if (followersOnly || resumeFollower) await ensureFollowerProfile();
 if (loopOnly) {
-  console.log(`--loop-only：跳过 clone 和 mirror，目标 @${resolvedTarget}`);
+  console.log(`--loop-only：执行单轮采集，目标 @${resolvedTarget}`);
   const code = await run(loopArgs(resolvedTarget), loginEnv);
+  await stop(code ? 'failed' : 'completed');
   process.exit(code);
 }
-if (account.cloned) {
-  console.log(`已 clone 过，跳过 clone；持久化目标 @${resolvedTarget}`);
-} else if (!copyProfile) {
-  console.log(`本次未启用资料复制，跳过 clone，使用已选目标 @${resolvedTarget} 继续运行。`);
-} else {
-  const profileName = resolvedTarget.toLowerCase();
-  const cloneArgs = ['scripts/clone_user/clone_user.ts', resolvedTarget, profileName, ...(cookiePath ? ['--cookie', cookiePath] : [])];
-  const code = await run(cloneArgs, loginEnv);
-  if (code !== 0) { console.error('clone 失败，停止流程'); process.exit(code); }
-  account = readAccount();
-  if (!account?.cloned) { console.error('clone 结束但账号未标记为已 clone，停止流程'); process.exit(1); }
-  resolvedTarget = account.copiedFromUsername || resolvedTarget;
-  console.log(`clone 完成并持久化：目标 @${resolvedTarget}`);
+if (copyProfile && !account.cloned) {
+  const owner = readAccount();
+  if (!owner?.username) {
+    console.error('缺少已核对的登录账号用户名，无法复制资料。');
+    await stop('failed');
+    process.exit(1);
+  }
+  const code = await run(['scripts/clone_user/clone_user.ts', resolvedTarget, owner.username], loginEnv, '复制头像和显示名称');
+  const cloned = readAccount();
+  if (code !== 0 || !cloned?.cloned || cloned.copiedFromUsername?.toLowerCase() !== resolvedTarget.toLowerCase()) {
+    console.error('未能确认头像和显示名称的复制结果，账号流程已停止。');
+    await stop('failed');
+    process.exit(code || 1);
+  }
+  resolvedTarget = cloned.copiedFromUsername;
 }
-
-
-outboxChild = spawn(process.execPath, ['scripts/follow/outbox-worker.ts', accountId, ...(confirmFollow ? ['--confirm-follow'] : [])], { cwd: process.cwd(), stdio: 'inherit', env: loginEnv });
-outboxChild.once('error', error => console.error(`关注 Outbox 子进程启动失败：${error.message}`));
-outboxChild.once('exit', (code, signal) => { outboxChild = null; if (!stopping) console.error(`关注 Outbox 已停止（code=${code}, signal=${signal}），队列保留。`); });
+console.log(`使用目标博主 @${resolvedTarget} 继续运行。`);
 
 const startActivity = () => {
   if (stopping || readAccount()?.invalid !== false) return;
-  activityChild = spawn(process.execPath, ['scripts/follow/follow-reply.ts', accountId, '--no-outbox'], { cwd: process.cwd(), stdio: 'inherit', env: loginEnv });
+  const activityChild = spawn(process.execPath, ['scripts/follow/follow-reply.ts', accountId, '--no-outbox'], { cwd: process.cwd(), stdio: 'inherit', env: loginEnv });
   activityChild.once('error', error => console.error(`事件监听启动失败：${error.message}`));
   activityChild.once('close', (code, signal) => {
-    activityChild = null;
     if (stopping) return;
     console.error(`事件监听已停止（code=${code}, signal=${signal}），30 秒后重试。`);
     activityRestartTimer = setTimeout(() => { activityRestartTimer = null; startActivity(); }, 30_000);
   });
-  console.log(`${xApiEnabled() ? 'X API' : '网页回关与 WebSocket 私信'}监听子进程已启动。`);
+  console.log(`${useApi ? 'X API' : '网页回关与 WebSocket 私信'}监听子进程已启动。`);
 };
 startActivity();
 
-const mirrorArgs = ['scripts/mirror/mirror-loop.ts', resolvedTarget, accountId, '--no-reply-scheduler',
-  ...(mirror === 'once' ? ['--backfill-only'] : [])];
-const startMirror = () => {
-  if (stopping || mirror === 'none') return;
-  if (readAccount()?.invalid !== false) { void stop('suspended'); return; }
-  mirrorChild = spawn(process.execPath, mirrorArgs, { cwd: process.cwd(), stdio: 'inherit' });
-  mirrorChild.once('error', (error) => console.error(`mirror 子进程启动失败：${error.message}`));
-  mirrorChild.once('exit', (code, signal) => {
-    mirrorChild = null;
-    if (stopping || mirror !== 'continuous') return;
-    if (code === X_API_CREDITS_EXIT) {
-      console.error('镜像已暂停，等待 X API 额度恢复。');
-      return;
-    }
-    console.error(`mirror 子进程退出（code=${code ?? 'null'}, signal=${signal ?? 'null'}），5 秒后重启。`);
-    restartTimer = setTimeout(() => { restartTimer = null; startMirror(); }, 5000);
-  });
-  console.log('mirror 子进程已启动，实时监听目标新帖。');
-};
-if (mirror !== 'none') startMirror();
+// 已有 Outbox 任务可以在首轮采集期间派发。
+const outboxChild = spawn(process.execPath, ['scripts/follow/outbox-worker.ts', accountId, ...(confirmFollow ? ['--confirm-follow'] : [])], { cwd: process.cwd(), stdio: 'inherit', env: loginEnv });
+outboxChild.once('error', error => console.error(`关注 Outbox 子进程启动失败：${error.message}`));
+outboxChild.once('exit', (code, signal) => { if (!stopping) console.error(`关注 Outbox 已停止（code=${code}, signal=${signal}），队列保留。`); });
 
 const loopCode = await run(loopArgs(resolvedTarget), loginEnv);
 resumeId = undefined;
@@ -223,13 +204,6 @@ if (loopCode !== 0) {
   await stop('failed');
   process.exit(loopCode);
 }
-// --no-mirror 仍保留粉丝定时调度和关注 Outbox。
-if (mirror === 'once') {
-  if (mirrorChild) await new Promise<void>((resolveExit) => mirrorChild!.once('exit', () => resolveExit()));
-  await stop(loopCode ? 'failed' : 'completed');
-  process.exit(loopCode);
-}
-
 mirrorStore = new MirrorStore(resolve(dataDir, 'mirror.sqlite'));
 mirrorStore.recoverStaleReplyJobs(new Date(Date.now() - 6 * 60 * 60 * 1000).toISOString());
 const schedulerMs = Math.max(1000, Number(process.env.MIRROR_REPLY_SCHEDULER_MS) || 60_000);
@@ -254,7 +228,6 @@ const processDueFollowerBatch = async (): Promise<boolean> => {
     if (recovery.kind === 'blocked') { followerScheduleBlocked = true; console.error(`存在需要人工检查的粉丝任务 ${recovery.id}；定时抓取暂停。`); return false; }
   } finally { db.close(); }
   if (checkpoint.done || checkpoint.due > Date.now()) return false;
-  await ensureFollowerProfile();
   telemetry.stage('执行粉丝定时续抓');
   console.log(recovery.kind === 'resume' ? `恢复未完成粉丝任务 ${recovery.id}，继续已保存断点。` : `开始粉丝定时续抓（每 ${Math.round(FOLLOWER_INTERVAL_MS / 60_000)} 分钟一批）：本批最多 200 人。`);
   const batchArgs = [...loopArgs(resolvedTarget).filter(arg => arg !== '--followers-only' && arg !== '--no-followers' && arg !== '--follower-profile'), '--followers-only', '--follower-profile', ...(recovery.kind === 'resume' ? ['--resume', recovery.id] : [])];
@@ -270,10 +243,10 @@ const processDueFollowerBatch = async (): Promise<boolean> => {
     followerBrowserFailures = retry.failures;
     if (retry.blocked) {
       followerScheduleBlocked = true;
-      console.error(`比特浏览器连续 ${followerBrowserFailures} 次无法启动，尚未开始采集；断点保留，请检查比特客户端和网络后重新启动定时任务。`);
+      console.error(`浏览器连续 ${followerBrowserFailures} 次无法启动，尚未开始采集；断点保留，请检查浏览器和网络后重新启动定时任务。`);
     } else {
       followerRetryAt = retry.retryAt;
-      console.error(`比特浏览器未能启动，尚未开始采集；断点保留，5 分钟后自动重试（${followerBrowserFailures}/${FOLLOWER_BROWSER_MAX_RETRIES}）。`);
+      console.error(`浏览器未能启动，尚未开始采集；断点保留，5 分钟后自动重试（${followerBrowserFailures}/${FOLLOWER_BROWSER_MAX_RETRIES}）。`);
     }
   } else if (failure === 'blocked') { followerScheduleBlocked = true; console.error('粉丝续抓失败，断点保留；请检查并恢复后重启定时调度。'); }
   else { followerRetryAt = 0; followerBrowserFailures = 0; }
@@ -299,7 +272,7 @@ const processDueReplyJob = async () => {
   console.log(`开始延迟回复爬取：${job.postUrl}（第 ${job.attempts + 1}/3 次）`);
   const args = ['scripts/loop/flow.ts', job.posterId, '--loop-only', '--post', job.postUrl, '--target', job.targetUsername,
     ...(yes || autoYes ? ['--yes'] : []), ...(cookiePath ? ['--cookie', cookiePath] : [])];
-  replyChild = spawn(process.execPath, args, { cwd: process.cwd(), stdio: 'inherit' });
+  replyChild = spawn(process.execPath, args, { cwd: process.cwd(), stdio: 'inherit', env: loginEnv });
   const code = await new Promise<number>((resolveCode) => {
     replyChild!.once('error', () => resolveCode(1));
     replyChild!.once('exit', (exitCode) => resolveCode(exitCode ?? 1));
@@ -340,15 +313,39 @@ function loopArgs(blogger: string): string[] {
 async function chooseTarget(childId: number): Promise<string> {
   const store = new AccountStore(dataDir);
   try {
-    const client = new LocalFollowClient();
     const reserved = loopOnly ? undefined : store.getCloneTarget(childId);
     if (reserved && target && reserved.username.toLowerCase() !== target.toLowerCase())
       throw new Error(`该账号已分配目标 @${reserved.username}，请继续使用已分配的目标。`);
+    if (reserved?.id && /^\d{1,19}$/.test(reserved.id)) {
+      if (reserved.id === accountId) throw new Error('目标博主与当前子账号相同');
+      if (store.cloneTargetTaken(childId, reserved)) throw new Error(`无法继续使用已分配的目标 @${reserved.username}`);
+      console.log(`使用本地已分配的目标博主 @${reserved.username}（${reserved.id}）。`);
+      return reserved.username;
+    }
+    const client = new LocalFollowClient();
     const requested = reserved?.username ?? target;
     if (requested) {
-      const id = xApiEnabled()
-        ? (await client.lookup(accountId, [{ username: requested }]))[requested.toLowerCase()]
-        : await withBrowserAccountTask(accountId, async (page, owner) => (await readBrowserProfile(page, owner, requested)).id);
+      const id = await verifyRequestedTargetId({
+        apiLookup: useApi
+          ? async () => (await client.lookup(accountId, [{ username: requested }]))[requested.toLowerCase()]
+          : undefined,
+        browserLookup: async () => {
+          const circuit = new XPageCircuit(xPageScope(accountId));
+          try {
+            circuit.guard();
+            return await withBrowserAccountTask(accountId, async (page, owner) => {
+              circuit.attach(page, 'discovery');
+              const profile = await readBrowserProfile(page, owner, requested);
+              circuit.guard();
+              return profile.id;
+            });
+          } catch (error) {
+            if (error instanceof XPageLogoTimeout) circuit.recordPageLimit(error.message);
+            throw error;
+          } finally { circuit.close(); }
+        },
+        onFallback: reason => console.warn(`${reason}，使用 Playwright 核对目标 @${requested}。`),
+      });
       if (!id || (reserved?.id && reserved.id !== id)) throw new Error(`无法核对博主 @${requested} 的数字 ID`);
       if (id === accountId) throw new Error('目标博主与当前子账号相同');
       if (store.reserveCloneTarget(childId, { id, username: requested })) return requested;
@@ -359,7 +356,7 @@ async function chooseTarget(childId: number): Promise<string> {
       const value = Number(process.env[name]);
       return Number.isInteger(value) && value > 0 ? value : fallback;
     };
-    console.log(`使用${xApiEnabled() ? ' X API ' : '浏览器'}搜索时尚相关博主。`);
+    console.log(`使用${useApi ? ' X API ' : '浏览器'}搜索时尚相关博主。`);
     const searchOptions = {
       accountId,
       origin: client.origin,
@@ -371,7 +368,7 @@ async function chooseTarget(childId: number): Promise<string> {
       isAvailable: (candidate: { id: string; username: string }) => loopOnly || !store.cloneTargetTaken(childId, candidate),
       reserve: (candidate: { id: string; username: string }) => loopOnly || store.reserveCloneTarget(childId, candidate),
     };
-    if (xApiEnabled()) return await discoverFashionTarget(searchOptions);
+    if (useApi) return await discoverFashionTarget(searchOptions);
     const circuit = new XPageCircuit(xPageScope(accountId));
     try {
       circuit.guard();
@@ -379,12 +376,15 @@ async function chooseTarget(childId: number): Promise<string> {
         circuit.attach(page, 'discovery');
         return discoverBrowserFashionTarget(page, owner, { ...searchOptions, guard: () => circuit.guard() });
       });
+    } catch (error) {
+      if (error instanceof XPageLogoTimeout) circuit.recordPageLimit(error.message);
+      throw error;
     } finally { circuit.close(); }
   } finally { store.close(); }
 }
 
-async function run(args: string[], env: NodeJS.ProcessEnv = process.env): Promise<number> {
-  telemetry.stage(args[0].includes('authorize-slots') ? '初始化浏览器授权' : args[0].includes('clone_user') ? '复制目标账号资料' : '登录并执行采集流程');
+async function run(args: string[], env: NodeJS.ProcessEnv = process.env, stage = '登录并执行采集流程'): Promise<number> {
+  telemetry.stage(stage);
   const code = await new Promise<number>((resolveCode) => {
     const child = spawn(process.execPath, args, { stdio: 'inherit', cwd: process.cwd(), env: { ...env, X_RUNTIME_ACCOUNT_ID: accountId } });
     child.once('error', error => { console.error(`子进程启动失败：${error.message}`); resolveCode(1); });

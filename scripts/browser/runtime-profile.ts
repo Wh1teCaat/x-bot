@@ -30,11 +30,15 @@ async function saveHistory(profile: string, history: string) {
   } finally { await rm(temp, { recursive: true, force: true }); }
 }
 
-export async function prepareRuntimeProfile(account: string, suffix = '', root = resolve('.data'), permissionSlot?: number) {
+export async function prepareRuntimeProfile(account: string, suffix = '', root = resolve('.data'), permissionSlot?: number, persistent = false) {
   if (!/^\d{1,19}$/.test(account) || !['', '-follow'].includes(suffix)) throw new Error('浏览器账号资料名无效');
   const name = account + suffix;
-  const runtime = join(root, 'browser-runtime', name);
+  const runtime = join(root, persistent ? 'playwright-profiles' : 'browser-runtime', name);
   const history = join(root, 'account-data', account, suffix ? 'exporter-follow' : 'exporter');
+  if (persistent && existsSync(join(runtime, '.history-ready'))) {
+    await assertClosed(runtime);
+    return { path: runtime, async saveAndRemove() {} };
+  }
   // 进程可能在旧快照改名与新快照落盘之间退出，优先恢复旧快照。
   if (!existsSync(history)) {
     const parent = resolve(history, '..'), prefix = `${suffix ? 'exporter-follow' : 'exporter'}.previous-`;
@@ -50,7 +54,7 @@ export async function prepareRuntimeProfile(account: string, suffix = '', root =
     await rm(runtime, { recursive: true, force: true });
   }
   if (!existsSync(join(history, '.initialized'))) {
-    const old = [join(root, 'chromium-profiles', name), join(root, 'browser-profiles', name)].find(path => existsSync(path));
+    const old = [join(root, 'browser-runtime', name), join(root, 'chromium-profiles', name), join(root, 'browser-profiles', name)].find(path => existsSync(path));
     if (old) { await assertClosed(old); await saveHistory(old, history); }
   }
   await mkdir(join(runtime, 'Default', 'IndexedDB'), { recursive: true, mode: 0o700 });
@@ -64,5 +68,5 @@ export async function prepareRuntimeProfile(account: string, suffix = '', root =
   }
   for (const name of indexedDbNames()) if (existsSync(join(history, name))) await cp(join(history, name), join(runtime, 'Default', 'IndexedDB', name), { recursive: true });
   await writeFile(join(runtime, '.history-ready'), '1', { mode: 0o600 });
-  return { path: runtime, async saveAndRemove() { await saveHistory(runtime, history); await rm(runtime, { recursive: true, force: true }); } };
+  return { path: runtime, async saveAndRemove() { if (!persistent) { await saveHistory(runtime, history); await rm(runtime, { recursive: true, force: true }); } } };
 }

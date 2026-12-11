@@ -8,7 +8,7 @@ import { DEFAULT_FASHION_SEARCH_QUERIES } from './user-search-query.ts';
 export const configSchema: Record<string, { default: string | number | boolean; label: string; min?: number; max?: number }> = {
   "X_API_ENABLED": {
     "default": false,
-    "label": "启用 X API（关闭时使用浏览器操作）"
+    "label": "允许已完成 OAuth 的账号使用 X API"
   },
   "X_ACCOUNT_ACTION_GAP_MIN_MS": {
     "default": 1000,
@@ -200,4 +200,8 @@ export function xApiEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const value = env.X_API_ENABLED ?? 'false';
   if (!/^(true|false|1|0)$/i.test(value)) throw new Error('X_API_ENABLED 必须为 true 或 false');
   return /^(true|1)$/i.test(value);
+}
+
+export function xAccountApiEnabled(account: { authenticated: boolean; accessToken: string | null; invalid: boolean } | null | undefined): boolean {
+  return Boolean(account?.authenticated && account.accessToken && !account.invalid && xApiEnabled());
 }

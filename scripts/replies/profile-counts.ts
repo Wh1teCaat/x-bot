@@ -1,6 +1,7 @@
 /** 在浏览器中打开用户主页，读取公开的关注数和粉丝数。 */
 import type { Page } from 'playwright';
 import { actionDelay } from '../browser/action-delay.ts';
+import { waitForXPageContent } from '../browser/x-page-logo.ts';
 
 /** 从主页文本中提取计数，例如 "1,234 Followers"、"1.2K 关注"。 */
 export function parseProfileCount(text: unknown): number | undefined {
@@ -39,7 +40,7 @@ export async function readProfileCounts(page: Page, username: string, guard: () 
   await actionDelay(page);
   await guard();
   await page.goto(`https://x.com/${username}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  await page.getByTestId('UserName').first().waitFor({ state: 'visible', timeout: 15000 });
+  await waitForXPageContent(page, page.getByTestId('UserName').first(), 15000);
   await guard();
   const followers = page.locator('a[href$="/followers"], a[href$="/followers/"]').first();
   const following = page.locator('a[href$="/following"], a[href$="/following/"]').first();

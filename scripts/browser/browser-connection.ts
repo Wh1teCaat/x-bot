@@ -16,13 +16,11 @@ export function usesPageDownloads(browser: Browser | null): boolean {
 }
 
 export async function connectBitBrowserCDP(endpoint: string, timeout = 30000, connect = chromium.connectOverCDP.bind(chromium)) {
-  try { return await connect(endpoint, { timeout }); }
-  catch (error) {
-    if (!/Browser\.setDownloadBehavior[^\n]*Browser context management is not supported/i.test(error.message)) throw error;
-    const browser = await connect(endpoint, { timeout, noDefaults: true, isLocal: true });
-    pageDownloadBrowsers.add(browser);
-    return browser;
-  }
+  // 多个账号任务会连接同一个比特窗口。各连接的 Playwright 临时目录不同，
+  // 默认浏览器级设置会互相覆盖，且其中一个连接退出就会清理自己的目录。
+  const browser = await connect(endpoint, { timeout, noDefaults: true, isLocal: true });
+  pageDownloadBrowsers.add(browser);
+  return browser;
 }
 
 /** 仅接受项目安装的 Playwright 浏览器、显式配置的浏览器或正式版 Chrome。 */
@@ -48,7 +46,7 @@ export async function verifyTestingListener(port: number, run: (command: string,
 }
 
 /** 校验监听者并使用 CDP 连接测试浏览器。 */
-export async function connectTestingBrowser({ timeout = 60000, port: requestedPort = undefined as number | undefined } = {}) {
+export async function connectTestingBrowser({ timeout = 60000, port: requestedPort = undefined as number | undefined, noDefaults = false } = {}) {
   const portText = String(requestedPort ?? process.env.X_BOT_CDP_PORT ?? '9333');
   if (!/^\d{1,5}$/.test(portText) || Number(portText) < 1 || Number(portText) > 65535) throw new Error('X_BOT_CDP_PORT 必须是有效端口');
   const port = Number(portText);
@@ -61,12 +59,15 @@ export async function connectTestingBrowser({ timeout = 60000, port: requestedPo
     bit = { pid, windowId };
   }
   const pid = await verifyTestingListener(port, execFileAsync, process.platform, bit);
-  const connect = bit ? connectBitBrowserCDP : (endpoint: string, timeout: number) => chromium.connectOverCDP(endpoint, { timeout });
+  const connect = bit ? connectBitBrowserCDP : (endpoint: string, timeout: number) => chromium.connectOverCDP(endpoint, { timeout, noDefaults, isLocal: true });
   let browser: Browser;
   try {
     // A browser launched with --remote-debugging-port uses a per-session WebSocket ID.
     browser = await connect(`http://127.0.0.1:${port}`, Math.min(timeout, 5000));
-  } catch {
+  } catch (error) {
+    // BitBrowser publishes the window-specific URL through /json/version.
+    // Its fixed /devtools/browser path returns 404 and would hide the actual failure.
+    if (bit) throw error;
     // Chrome's interactive remote-debugging UI also exposes this stable endpoint.
     browser = await connect(`ws://127.0.0.1:${port}/devtools/browser`, timeout);
   }

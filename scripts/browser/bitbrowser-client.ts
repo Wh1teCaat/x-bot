@@ -23,7 +23,10 @@ export class BitBrowserRateLimitError extends Error {
 }
 
 const POOL_WINDOW_REMARK = 'x-bot isolated pool';
-export type BitWindowCredentials = { username: string; password: string; secretKey: string };
+
+export function bitBrowserHeadless(env = process.env): boolean {
+  return /^(1|true|yes)$/i.test(env.X_HEADLESS || '');
+}
 
 export function localBitBrowserOrigin(input: string): string {
   let url: URL;
@@ -101,29 +104,19 @@ export class BitBrowserClient {
     if (!/^x-bot-login-test-[a-f0-9]{12}$/.test(name)) throw new Error('测试窗口名称无效');
     return this.createWindow(name, 'x-bot temporary login test');
   }
-  async createAccountWindow(name: string, credentials: BitWindowCredentials): Promise<string> {
-    if (!/^x-bot-x-[a-z0-9_]{1,15}-[a-f0-9]{8}$/.test(name)) throw new Error('账号窗口名称无效');
-    return this.createWindow(name, 'x-bot X account', credentials);
-  }
   async createActivityWindow(name: string): Promise<string> {
     if (!/^x-bot-activity-\d{1,19}-[a-f0-9]{8}$/.test(name)) throw new Error('监听窗口名称无效');
     return this.createWindow(name, 'x-bot temporary activity');
   }
-  private async createWindow(name: string, remark: string, credentials?: BitWindowCredentials): Promise<string> {
+  private async createWindow(name: string, remark: string): Promise<string> {
     const data = await this.post('/browser/update', {
       name, platform: 'https://x.com', platformIcon: 'x.com', url: '', remark,
-      userName: credentials?.username ?? '', password: credentials?.password ?? '',
-      ...(credentials ? { faSecretKey: credentials.secretKey } : {}),
+      userName: '', password: '',
       proxyMethod: 2, proxyType: 'noproxy', browserFingerPrint: {}, syncCookies: false, syncIndexedDb: false, syncExtensions: false, syncUserExtensions: false, syncLocalStorage: false,
       ...(name.startsWith('x-bot-activity-') ? { workbench: 'disable', syncTabs: false } : {}),
     });
     if (typeof data.id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(data.id)) throw new Error('比特浏览器未返回有效的窗口 ID');
     return data.id;
-  }
-  async verifyWindowCredentials(id: string, credentials: BitWindowCredentials): Promise<boolean> {
-    if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error('比特浏览器窗口 ID 无效');
-    const data = await this.post('/browser/detail', { id });
-    return data.userName === credentials.username && data.password === credentials.password && data.faSecretKey === credentials.secretKey;
   }
   async isolated(id: string): Promise<boolean> {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error('比特浏览器窗口 ID 无效');

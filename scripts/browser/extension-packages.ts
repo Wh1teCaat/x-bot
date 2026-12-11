@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { EXPORTER24_EXTENSION_ID } from './exporter24.ts';
 
 export const COMMENTCRATE_EXTENSION_ID = 'haaahmifcccbgagmopbhbkgabgblmcbl';
+export const XPORTER_EXTENSION_ID = 'jghmghialodmkmbcpfnhkgllkmjafmja';
 export function extensionIdFromKey(key: unknown): string | null {
   if (typeof key !== 'string' || !key) return null;
   const hex = createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32);

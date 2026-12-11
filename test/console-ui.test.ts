@@ -10,11 +10,11 @@ test('console expands account logs, preserves expansion on refresh, filters and 
   const page = await browser.newPage({ viewport: { width: 1440, height: 1050 } });
   await page.addInitScript(() => { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { (window as any).__copiedLogs = text; } } }); });
   const now = Date.now();
-  const alice = { id: '1', username: 'alice', name: 'Alice Studio', status: 'running', stats: { following: 128, mutual: 36, queued: 72, pending: 3, uncertain: 0, manual: 0, inbound: 41 }, sessions: [
+  const alice = { id: '1', username: 'alice', name: 'Alice Studio', status: 'running', canStart: true, light: 'running', displayStatus: 'running', stats: { following: 128, mutual: 36, queued: 72, pending: 3, uncertain: 0, manual: 0, inbound: 41 }, sessions: [
     { worker: 'loop', stage: '抓取粉丝（200 人）', status: 'running', stageStatus: 'running' },
     { worker: 'outbox', stage: '等待下一批关注', status: 'running', stageStatus: 'waiting' },
   ], checkpoints: [{ blogger: 'fashion', offset: 400, due: now + 300000, done: false }], nextFollowAt: now + 300000 };
-  const bob = { ...alice, id: '2', username: 'bob', name: '<img src=x onerror="window.injected=true">', status: 'interrupted', sessions: [], stats: { ...alice.stats, following: 52, mutual: 12, queued: 0 }, checkpoints: [], nextFollowAt: null };
+  const bob = { ...alice, id: '2', username: 'bob', name: '<img src=x onerror="window.injected=true">', status: 'interrupted', light: 'waiting', displayStatus: 'interrupted', sessions: [], stats: { ...alice.stats, following: 52, mutual: 12, queued: 0 }, checkpoints: [], nextFollowAt: null };
   const fixture = { generatedAt: now, accounts: [alice, bob], logs: [], steps: [], nextBefore: null };
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
   let fail = false, starts = 0, batchStarts = 0, deletes = 0;
@@ -30,7 +30,7 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     }
     if (url.pathname === '/api/console/start-all') {
       assert.equal(route.request().method(), 'POST');
-      assert.deepEqual(route.request().postDataJSON(), { confirm: true, copyProfile: false });
+      assert.deepEqual(route.request().postDataJSON(), { confirm: true });
       batchStarts++;
       return route.fulfill({ status: 202, json: { message: '已启动 1 个，跳过 1 个，失败 0 个', results: [
         { username: 'alice', message: '正在运行' }, { username: 'bob', message: '长 loop 已启动' },
@@ -38,7 +38,7 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     }
     if (url.pathname === '/api/console/2/start') {
       assert.equal(route.request().method(), 'POST');
-      assert.deepEqual(route.request().postDataJSON(), { target: '@fashion', confirm: true, copyProfile: true });
+      assert.deepEqual(route.request().postDataJSON(), { target: '@fashion', confirm: true });
       starts++;
       return route.fulfill({ status: 202, json: { message: '长 loop 已启动' } });
     }
@@ -61,7 +61,15 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     assert.equal(await page.locator('#following').innerText(), '180');
     assert.equal(await page.locator('#updated').count(), 0);
     assert.equal(await page.locator('.account-light.running').count(), 1);
-    assert.equal(await page.locator('.account-light.error').count(), 1);
+    assert.equal(await page.locator('.account-light.waiting').count(), 1);
+    const aliceCard = page.locator('details[data-id="1"]');
+    Object.assign(alice, { light: 'waiting', displayStatus: 'cooldown' });
+    await page.locator('#refresh').click();
+    await aliceCard.locator('.account-light.waiting[aria-label="冷却中"]').waitFor();
+    await aliceCard.locator('.badge.cooldown').waitFor();
+    Object.assign(alice, { light: 'running', displayStatus: 'running' });
+    await page.locator('#refresh').click();
+    await aliceCard.locator('.account-light.running').waitFor();
     await page.locator('#settings-open').click();
     await page.locator('input[name="MIRROR_INTERVAL_MS"]').fill('90000');
     await page.locator('#settings-save').click();
@@ -88,8 +96,7 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     await page.waitForFunction(() => document.querySelector('.logs')?.textContent?.includes('粉丝本批'));
     await page.locator('details[data-id="2"] summary').click();
     await page.locator('details[data-id="2"] button[data-action="start"]').click();
-    assert.equal(await page.locator('#start-clone').isChecked(), false);
-    await page.locator('#start-clone').check();
+    assert.match(await page.locator('#start-dialog').innerText(), /任务使用已导入的 Cookie 启动/);
     await page.locator('#start-target').fill('@fashion');
     await page.locator('#start-submit').click();
     await page.locator('#start-dialog').waitFor({ state: 'hidden' });
@@ -101,7 +108,7 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     assert.equal(await page.locator('#no-results').isVisible(), true);
     await page.locator('#start-all').click();
     assert.equal(await page.locator('#start-target').isVisible(), false);
-    assert.equal(await page.locator('#start-clone').isChecked(), false);
+    assert.match(await page.locator('#start-dialog').innerText(), /任务使用已导入的 Cookie 启动/);
     await page.locator('#start-submit').click();
     await page.locator('#start-dialog').waitFor({ state: 'hidden' });
     assert.equal(batchStarts, 1);
@@ -112,7 +119,11 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     await page.waitForFunction(() => document.querySelector('#notice')?.textContent?.includes('503'));
     assert.equal(await page.locator('details:visible').count(), 1);
     fail = false;
-    Object.assign(bob, { invalid: true });
+    Object.assign(bob, { status: 'stopped', light: 'stopped', displayStatus: 'stopped' });
+    await page.locator('#refresh').click();
+    await page.locator('#filter').selectOption('all');
+    await page.locator('details[data-id="2"] .account-light.stopped[aria-label="已停止"]').waitFor();
+    Object.assign(bob, { invalid: true, displayStatus: 'suspended' });
     await page.locator('#refresh').click();
     await page.locator('#filter').selectOption('invalid');
     await page.getByText('已失效（封禁）').waitFor();
@@ -134,7 +145,7 @@ test('account settings look up one username and update the selected PIN', { skip
       const path = new URL(route.request().url()).pathname;
       if (path === '/cookies') return route.fulfill({ contentType: 'text/html', body: readFileSync(new URL('../src/index.html', import.meta.url), 'utf8') });
       paths.push(path);
-      if (path.endsWith('/browser-status')) return route.fulfill({ json: { user: { id: '42', username: 'Alice', name: 'Alice' }, windowStatus: 'closed', browserReady: true, hasXChatPin: false } });
+      if (path.endsWith('/browser-status')) return route.fulfill({ json: { user: { id: '42', username: 'Alice', name: 'Alice' }, authorized: false, browserReady: true, hasXChatPin: false } });
       assert.equal(path, '/api/accounts/42/xchat-pin');
       const { pin } = route.request().postDataJSON();
       assert.ok(pin === '0042' || pin === null);
@@ -144,7 +155,9 @@ test('account settings look up one username and update the selected PIN', { skip
     assert.deepEqual(paths, []);
     await page.getByLabel('X 用户名').fill('@Alice');
     await page.getByRole('button', { name: '检查浏览器状态' }).click();
-    await page.getByText('比特窗口已关闭').waitFor();
+    await page.getByText('浏览器已就绪').waitFor();
+    assert.equal(await page.getByRole('button', { name: '创建比特窗口' }).count(), 0);
+    await page.getByRole('heading', { name: 'OAuth 授权（可选）' }).waitFor();
     await page.getByLabel('XChat PIN').fill('0042');
     await page.getByRole('button', { name: '保存 PIN', exact: true }).click();
     await page.getByText('已保存 PIN', { exact: true }).waitFor();

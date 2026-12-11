@@ -3,7 +3,7 @@ import '../../src/runtime-config.ts';
 import type { Page } from 'playwright';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureExporter24Auth, readExporter24Gate, EXPORTER24_EXTENSION_ID } from './exporter24.ts';
-import { ExporterError } from './exporter-retry.ts';
+import { ExporterError, ExporterTransientError } from './exporter-retry.ts';
 import { actionDelay, pageAction } from './action-delay.ts';
 
 export const FOLLOWER_BATCH_SIZE = 200;
@@ -141,7 +141,9 @@ async function readFollowerBatchOnce(page: Page, username: string, checkpoint: F
       return { running: Boolean(s.runningTaskId || s.isProcessing), count: s.fetchedCount, more: Boolean(s.profileList.hasMore) };
     });
     if (!progress.running) {
-      if (progress.count < target && progress.more) throw new Error('exporter24 未完成本批抓取，请检查登录、额度或限流；断点未提交');
+      if (progress.count < target && progress.more) {
+        throw new ExporterTransientError(`exporter24 未完成本批抓取（累计 ${progress.count}/${target} 人），断点未提交`);
+      }
       break;
     }
     if (Date.now() >= deadline) throw new Error('exporter24 本批抓取超时；请检查扩展任务后恢复');

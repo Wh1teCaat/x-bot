@@ -1,6 +1,10 @@
 import type { Page } from 'playwright';
 import { actionDelay, pageAction } from './action-delay.ts';
 
+export class CommentCratePermissionRequired extends Error {
+  constructor() { super('CommentCrate 缺少 X 站点权限，需要在浏览器窗口中确认授权'); }
+}
+
 /** 检查 X 站点权限；缺失时让用户在扩展页面主动授权，并等待 Chrome 的确认。 */
 export async function ensureCommentCratePermission(page: Page, options: { headless?: boolean; timeoutMs?: number; label?: string } = {}): Promise<void> {
   const granted = await page.evaluate(async () => {
@@ -10,7 +14,7 @@ export async function ensureCommentCratePermission(page: Page, options: { headle
     return await crate.permissions.create(api).has(platform);
   });
   if (granted) return;
-  if (options.headless) throw new Error('CommentCrate 缺少 X 站点权限；请关闭 X_HEADLESS，在浏览器窗口中完成授权');
+  if (options.headless) throw new CommentCratePermissionRequired();
   await actionDelay(page);
   await page.evaluate((label) => {
     const crate = (globalThis as any).CommentCrate;

@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { safeLog } from './runtime-monitor.ts';
+import { xPageScope } from '../scripts/browser/x-page-scope.ts';
 
 type Account = { uuid?: string | null; username?: string; name?: string | null; authenticated?: boolean; invalid?: boolean };
 export const stageLabels: Record<string, string> = { search: '搜索博主帖子', export: '抓取帖子回复', 'followers-export': '抓取粉丝（200 人）', filter: '整理候选用户', qualify: '筛选关注/粉丝比例', evaluate: '模型评估', follow: '写入关注队列', done: '本轮完成' };
@@ -13,10 +14,16 @@ function sessionStatus(session: any, now: number, alive: (pid: number) => boolea
   if (session.ended_at != null) return session.status;
   return now - session.updated_at <= 45000 && alive(session.pid) ? 'running' : 'interrupted';
 }
+const exitStatuses = new Set(['stopped', 'completed', 'failed', 'suspended']);
+function stageNeedsRecovery(session: { worker: string; stage: string | null; stageStatus: string | null }) {
+  return session.stageStatus === 'recovering' || (session.worker === 'activity' &&
+    (session.stage?.startsWith('准备') || session.stageStatus === 'waiting' && session.stage !== '监听关注与回关事件')) ||
+    session.stage === '等待人工确认关注';
+}
 /** 采集流程中属于“帖子扫描并关注”的阶段；名称来自 stageLabels。 */
 const postStages = new Set(['搜索博主帖子', '抓取帖子回复', '整理候选用户', '筛选关注/粉丝比例', '模型评估', '写入关注队列']);
 /** clone 各细步骤都归入“预处理”。 */
-const cloneStages = new Set(['复制目标账号资料', '复制头像、显示名称和简介', '核对资料保存结果', '保存并核对用户名']);
+const cloneStages = new Set(['复制目标账号资料', '复制头像和显示名称', '复制头像、显示名称和简介', '核对资料保存结果', '保存并核对用户名']);
 
 /** 把单个细步骤归入粗粒度阶段；监听、限流等待等不属于展示阶段时返回 null。 */
 export function stepPhase(step: { worker?: string; name?: string }): string | null {
@@ -62,13 +69,35 @@ export function groupConsoleSteps(steps: any[], now = Date.now()) {
   }
   return grouped.sort((a, b) => b.startedAt - a.startedAt).slice(0, 80);
 }
-export function readConsole(dataDir: string, accounts: Account[], options: { accountId?: string; before?: number; now?: number; alive?: (pid: number) => boolean } = {}) {
+export function readConsole(dataDir: string, accounts: Account[], options: { accountId?: string; before?: number; hasCookie?: (id: string) => boolean; now?: number; alive?: (pid: number) => boolean } = {}) {
   const now = options.now ?? Date.now(), alive = options.alive ?? processAlive;
   const dbs: DatabaseSync[] = [];
   const connect = (name: string) => { const db = open(join(dataDir, name)); if (db) { dbs.push(db); db.exec('PRAGMA busy_timeout=1000'); } return db; };
   try {
     const runtime = connect('runtime.sqlite'), follows = connect('following.sqlite'), loop = connect('loop.sqlite');
     const allRuns = table(loop, 'runs') ? loop!.prepare('SELECT id,status,stage,state,pid,updated_at FROM runs ORDER BY updated_at DESC LIMIT 1000').all() : [];
+    const pageCircuit = table(loop, 'circuits') ? loop!.prepare("SELECT state FROM circuits WHERE scope=? AND state IN ('open','half_open')") : null;
+    const hasInbound = table(follows, 'inbound_follows');
+    const hasSnapshot = table(follows, 'follower_snapshot');
+    const hasSnapshotRelationship = hasSnapshot && follows!.prepare("SELECT 1 FROM pragma_table_info('follower_snapshot') WHERE name='relationship'").get();
+    const distinctAccountsObserved = (...sources: (string | undefined)[]) => {
+      const queries = sources.filter(Boolean);
+      if (queries.length) return follows!.prepare(`SELECT count(DISTINCT target_id) n FROM (${queries.join(' UNION ALL ')})`);
+    };
+    const inboundCount = distinctAccountsObserved(
+      hasInbound ? 'SELECT target_id FROM inbound_follows WHERE account_id=:id' : undefined,
+      hasSnapshot ? 'SELECT follower_id AS target_id FROM follower_snapshot WHERE account_id=:id' : undefined,
+    );
+    const snapshotMutual = hasSnapshotRelationship
+      ? "SELECT follower_id AS target_id FROM follower_snapshot WHERE account_id=:id AND relationship='mutual'"
+      : hasSnapshot && table(follows, 'follower_snapshot_relationships') ? `SELECT r.follower_id AS target_id FROM follower_snapshot_relationships r
+        JOIN follower_snapshot s ON s.account_id=r.account_id AND s.follower_id=r.follower_id
+        WHERE r.account_id=:id AND r.relationship='mutual'` : undefined;
+    const mutualCount = distinctAccountsObserved(
+      hasInbound && table(follows, 'follows') ? `SELECT f.target_id FROM follows f WHERE f.account_id=:id AND f.status='following'
+        AND EXISTS (SELECT 1 FROM inbound_follows i WHERE i.account_id=f.account_id AND i.target_id=f.target_id)` : undefined,
+      snapshotMutual,
+    );
     const result = accounts.filter(account => account.uuid && (!options.accountId || options.accountId === account.uuid)).map(account => {
       const id = account.uuid!;
       const count = (sql: string) => Number(follows!.prepare(sql).get(id)?.n ?? 0);
@@ -76,8 +105,8 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
         following: table(follows, 'follows') ? count("SELECT count(*) n FROM follows WHERE account_id=? AND status='following'") : 0,
         pending: table(follows, 'follows') ? count("SELECT count(*) n FROM follows WHERE account_id=? AND status='pending'") : 0,
         uncertain: table(follows, 'follows') ? count("SELECT count(*) n FROM follows WHERE account_id=? AND status='uncertain'") : 0,
-        inbound: table(follows, 'inbound_follows') ? count('SELECT count(DISTINCT target_id) n FROM inbound_follows WHERE account_id=?') : 0,
-        mutual: table(follows, 'inbound_follows') && table(follows, 'follows') ? count("SELECT count(*) n FROM follows f WHERE f.account_id=? AND f.status='following' AND EXISTS(SELECT 1 FROM inbound_follows i WHERE i.account_id=f.account_id AND i.target_id=f.target_id)") : 0,
+        inbound: Number(inboundCount?.get({ id })?.n ?? 0),
+        mutual: Number(mutualCount?.get({ id })?.n ?? 0),
         queued: table(follows, 'follow_outbox') ? count("SELECT count(*) n FROM follow_outbox WHERE account_id=? AND status='queued'") : 0,
         manual: table(follows, 'follow_outbox') ? count("SELECT count(*) n FROM follow_outbox WHERE account_id=? AND status='manual'") : 0,
       };
@@ -85,7 +114,7 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
         LEFT JOIN runtime_steps p ON p.id=(SELECT max(id) FROM runtime_steps WHERE session_id=s.id)
         WHERE s.account=? ORDER BY (s.ended_at IS NULL AND s.updated_at>=?) DESC,s.started_at DESC LIMIT 40`).all(id, now - 45000).map((s: any) => ({
           id: s.id, worker: s.worker, status: sessionStatus(s, now, alive), startedAt: s.started_at, updatedAt: s.updated_at,
-          stage: s.stage, stageStatus: s.stage_status, stageStartedAt: s.stage_started_at,
+          endedAt: s.ended_at, stage: s.stage, stageStatus: s.stage_status, stageStartedAt: s.stage_started_at,
         })) : [];
       const run = allRuns.find(row => { try { return JSON.parse(String(row.state)).followAccountId === id; } catch { return false; } });
       const fallback = run ? { id: run.id, stage: stageLabels[String(run.stage)] || String(run.stage),
@@ -101,7 +130,25 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
       const flow = latestWorkers.get('flow');
       const terminalFlow = flow && flow.status !== 'running' && flow.updatedAt >= Math.max(...sessions.map(s => s.startedAt)) ? flow : null;
       const status = active.length ? 'running' : fallback?.status === 'running' ? 'running' : terminalFlow?.status || sessions[0]?.status || fallback?.status || 'idle';
-      return { id, username: account.username || id, name: account.name || account.username || id, authorized: Boolean(account.authenticated), invalid: Boolean(account.invalid), status, needsAttention: Boolean(account.invalid) || needsAttention, stats, sessions, fallback, checkpoints, nextFollowAt };
+      const circuit = pageCircuit && /^\d{1,19}$/.test(id) ? pageCircuit.get(xPageScope(id))?.state : undefined;
+      const exited = (terminalFlow ?? sessions[0])?.endedAt != null && exitStatuses.has(status);
+      const probing = circuit === 'half_open' || active.some(s => s.stage === '执行限流恢复探测');
+      const coolingDown = circuit === 'open' || active.some(s => s.stageStatus === 'cooldown' || s.stage === 'X API 限流，等待熔断冷却');
+      // 采集子进程结束后，由仍在运行的调度器报告恢复进度。
+      const schedulerRunning = latestWorkers.get('scheduler')?.status === 'running';
+      const workerNeedsRecovery = [...latestWorkers.values()].some(s =>
+        s.startedAt >= (flow?.startedAt ?? 0) && !(schedulerRunning && s.worker === 'loop') && (failed(s.status) || s.stageStatus === 'failed'));
+      let light = 'idle', displayStatus = account.invalid ? 'suspended' : status;
+      if (exited && status === 'stopped') light = 'stopped';
+      else if ((coolingDown || probing) && !account.invalid) {
+        light = 'waiting';
+        displayStatus = probing ? 'probing' : 'cooldown';
+      } else if (exited) light = 'stopped';
+      else if (account.invalid || status !== 'idle' && status !== 'running' || workerNeedsRecovery || active.some(stageNeedsRecovery)) {
+        light = 'waiting';
+        if (displayStatus === 'running') displayStatus = 'waiting';
+      } else if (status === 'running') light = 'running';
+      return { id, username: account.username || id, name: account.name || account.username || id, authorized: Boolean(account.authenticated), canStart: !account.invalid && Boolean(options.hasCookie?.(id)), invalid: Boolean(account.invalid), status, displayStatus, light, needsAttention: Boolean(account.invalid) || needsAttention, stats, sessions, fallback, checkpoints, nextFollowAt };
     });
     let logs: any[] = [], steps: any[] = [];
     if (options.accountId && result.length && table(runtime, 'runtime_logs')) {

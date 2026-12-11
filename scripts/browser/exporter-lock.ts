@@ -1,4 +1,5 @@
 import { open, readFile, stat, unlink } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { resolve } from 'node:path';
 
 /**
@@ -7,12 +8,13 @@ import { resolve } from 'node:path';
  */
 export const EXPORTER_LOCK_PATH = resolve('.data', 'exporter.lock');
 
-export type ExporterLockOptions = { timeoutMs?: number; pollMs?: number; lockPath?: string };
+export type ExporterLockOptions = { timeoutMs?: number; pollMs?: number; lockPath?: string; signal?: AbortSignal };
 
 /** 获取锁并返回释放函数；调用方必须在 finally 里释放。 */
-export async function acquireExporterLock({ timeoutMs = 15 * 60 * 1000, pollMs = 500, lockPath = EXPORTER_LOCK_PATH }: ExporterLockOptions = {}) {
+export async function acquireExporterLock({ timeoutMs = 15 * 60 * 1000, pollMs = 500, lockPath = EXPORTER_LOCK_PATH, signal }: ExporterLockOptions = {}) {
   const started = Date.now();
   for (;;) {
+    signal?.throwIfAborted();
     let handle;
     try {
       handle = await open(lockPath, 'wx', 0o600);
@@ -34,7 +36,7 @@ export async function acquireExporterLock({ timeoutMs = 15 * 60 * 1000, pollMs =
       }
       if (stale) { await unlink(lockPath).catch(() => {}); continue; }
       if (Date.now() - started >= timeoutMs) throw new Error('等待 exporter 锁超时（另一个任务仍在运行）');
-      await new Promise(resolveWait => setTimeout(resolveWait, pollMs));
+      await delay(pollMs, undefined, { signal });
       continue;
     }
     return async () => {

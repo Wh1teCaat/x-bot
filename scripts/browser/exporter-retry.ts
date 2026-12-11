@@ -1,5 +1,15 @@
 import type { DatabaseSync } from 'node:sqlite';
 
+const EXPORTER24_LOOKUP_DELAYS = [1, 5, 10, 15].map(minutes => minutes * 60_000);
+export type Exporter24LookupRetry = { username: string; attempts: number; nextAt: number | null };
+
+/** 同一位候选人连续失败时延后处理，直到四次延迟重试都用完。 */
+export function nextExporter24LookupRetry(username: string, previous?: Exporter24LookupRetry, now = Date.now()): Exporter24LookupRetry {
+  const attempts = (previous?.username === username ? previous.attempts : 0) + 1;
+  const delay = EXPORTER24_LOOKUP_DELAYS[attempts - 1];
+  return { username, attempts, nextAt: delay ? now + delay : null };
+}
+
 /** exporter 故障与 X 熔断分开记录；等待期与次数跨进程、重启保留。 */
 export class ExporterRetry {
   private db: DatabaseSync;
@@ -70,7 +80,7 @@ export class ExporterRetryExhaustedError extends ExporterError {
   }
 }
 
-/** 登录接口的网络错误与身份、额度等需要人工处理的错误分开。 */
+/** 调用方确认可退避的扩展错误不依赖报错文案判断。 */
 export class ExporterTransientError extends Error {
   readonly status?: number;
   constructor(message: string, cause?: unknown, status?: number) { super(message, { cause }); this.name = 'ExporterTransientError'; this.status = status; }

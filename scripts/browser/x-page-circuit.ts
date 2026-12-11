@@ -70,7 +70,7 @@ export class XPageCircuit {
     if (hasActivePageJob(this.db, this.scope, ['cooldown'])) throw new Error('该账号已有采集任务负责 X 页面冷却恢复，请等待其探测结果');
     return circuit;
   }
-  recordPageLimit() { this.resilience.open(this.scope, 'X 页面显示速率限制'); }
+  recordPageLimit(reason = 'X 页面显示速率限制') { this.resilience.open(this.scope, reason); }
   /** 允许唯一的只读首页检查探测已到期的熔断，成功后恢复页面操作。 */
   async verifyStartup(verify: () => Promise<void>, onProbe: () => void = () => {}) {
     const token = randomUUID();

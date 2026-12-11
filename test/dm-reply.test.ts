@@ -1,7 +1,7 @@
 /** 验证回关欢迎私信生成与本地发送客户端的行为与边界。 */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ensureHello, generateDmReply, LocalDmClient, createReplyDispatcher } from '../scripts/follow/dm-reply.ts';
+import { ensureHello, generateDmReply, LocalDmClient, createReplyDispatcher, dmApiUnavailable } from '../scripts/follow/dm-reply.ts';
 
 function client(content: string, finishReason = 'stop') {
   return { chat: { completions: { create: async () => ({ choices: [{ finish_reason: finishReason, message: { content } }] }) } } };
@@ -14,26 +14,32 @@ test('ensureHello keeps an existing hello first word and prepends it otherwise',
   assert.equal(ensureHello('  hello   '), 'hello');
 });
 
-test('generateDmReply always starts with hello and rejects incomplete responses', async () => {
-  assert.equal(await generateDmReply(client('Hi there!'), { username: 'alice' }), 'hello Hi there!');
-  assert.equal(await generateDmReply(client('hello world'), { username: 'alice' }), 'hello world');
+test('generateDmReply starts with hello and rejects incomplete responses', async () => {
+  const guidance = 'thanks for following and feel free to reach us on WhatsApp at +852 5712 7467.';
+  assert.equal(await generateDmReply(client(guidance), { username: 'alice' }), `hello ${guidance}`);
   await assert.rejects(generateDmReply(client('   '), { username: 'alice' }), /未返回完整私信/);
   await assert.rejects(generateDmReply(client('hello', 'length'), { username: 'alice' }), /未返回完整私信/);
 });
 
-test('welcome generation loads the conversation skill and identifies the greeting stage', async () => {
-  let request: any;
+test('welcome requires WhatsApp and the target number in the same sentence', async () => {
+  const requests: any[] = [];
+  const drafts = [
+    'hello, thanks for following.',
+    'hello, thanks for following and reach us on WhatsApp at +852 5712 74670.',
+    'Hello, thanks for following! Please contact us on WhatsApp at +852 5712 7467.',
+    'hello, thanks for following and please contact us on WhatsApp at +852 5712 7467.',
+  ];
   const llm = { chat: { completions: { create: async (input: any) => {
-    request = input;
-    return { choices: [{ finish_reason: 'stop', message: { content: 'hello there' } }] };
+    requests.push(input);
+    const content = drafts[requests.length - 1];
+    return { choices: [{ finish_reason: 'stop', message: { content } }] };
   } } } };
-  await generateDmReply(llm, { username: 'alice' });
-  assert.match(request.messages[0].content, /\+852 5712 7467/);
-  assert.match(request.messages[0].content, /不要询问购买意向/);
-  assert.deepEqual(JSON.parse(request.messages[1].content), { stage: '回关后的第一条私信', username: 'alice' });
-  request = undefined;
-  assert.match(await generateDmReply(llm, { username: 'alice' }, '一次性欢迎'), /\+852 5712 7467/);
-  assert.equal(request, undefined, '无 PIN 欢迎不调用模型');
+  assert.equal(await generateDmReply(llm, { username: 'alice' }), drafts[3]);
+  assert.equal(requests.length, 4);
+  assert.match(requests[0].messages[0].content, /\+852 5712 7467/);
+  assert.deepEqual(JSON.parse(requests[0].messages[1].content), { stage: '回关后的第一条私信', username: 'alice' });
+  assert.deepEqual(requests[1].messages.at(-2), { role: 'assistant', content: drafts[0] });
+  assert.match(await generateDmReply(null, { username: 'alice' }), /WhatsApp.*\+852 5712 7467/);
 });
 
 test('LocalDmClient sends a DM through the local service and validates ids', async () => {
@@ -52,6 +58,30 @@ test('LocalDmClient sends a DM through the local service and validates ids', asy
   assert.equal(JSON.parse(String(calls[0].init.body)).text, 'hello there');
   await assert.rejects(dm.send('bad', '123', 'hello'), /账号 ID 无效/);
   await assert.rejects(dm.send('1', 'bad', 'hello'), /账号 ID 无效/);
+});
+
+test('classifies API rejections without treating ambiguous DM errors as safe to resend', async () => {
+  for (const { status, code, allowsBrowser } of [
+    { status: 402, allowsBrowser: true },
+    { status: 403, code: 'dm_api_unavailable', allowsBrowser: true },
+    { status: 403, allowsBrowser: false },
+    { status: 409, code: 'account_suspended', allowsBrowser: false },
+    { status: 429, allowsBrowser: false },
+    { status: 502, allowsBrowser: false },
+  ]) {
+    const dm = new LocalDmClient({ fetchImpl: async () => Response.json({ code }, { status }) });
+    await assert.rejects(dm.send('1', '2', 'hello'), error => {
+      assert.equal(dmApiUnavailable(error), allowsBrowser);
+      return true;
+    });
+  }
+  for (const code of ['ECONNREFUSED', 'UND_ERR_HEADERS_TIMEOUT']) {
+    const dm = new LocalDmClient({ fetchImpl: async () => { throw new Error('fetch failed', { cause: { code } }); } });
+    await assert.rejects(dm.send('1', '2', 'hello'), error => {
+      assert.equal(dmApiUnavailable(error), code === 'ECONNREFUSED');
+      return true;
+    });
+  }
 });
 
 test('createReplyDispatcher serializes, dedupes and continues after a failure', async () => {

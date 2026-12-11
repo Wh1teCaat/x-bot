@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { ResilienceStore } from '../scripts/loop/resilience.ts';
 import { createLoopOrchestrator } from '../scripts/loop/loop-orchestrator.ts';
+import { nextExporter24LookupRetry, type Exporter24LookupRetry } from '../scripts/browser/exporter-retry.ts';
 
 const pageScope = 'x:101';
 const tick = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -49,6 +50,69 @@ test('never automatically repeats an interrupted export or follow', async () => 
     } });
     assert.equal(await loop.start(), 'manual'); await clock.advance(3600000); assert.equal(calls, 1); db.close();
   }
+});
+
+test('exporter24 delays the saved lookup independently of X and keeps its deadline across a restart', async () => {
+  const { db, resilience, clock } = setup();
+  let calls = 0, retry: Exporter24LookupRetry | undefined;
+  const options = { db, pageScope, runId: 'exporter-lookup', ...clock,
+    probe: async () => assert.fail('exporter24 must not use the X page probe'),
+    execute: async ({ resume }) => {
+      assert.equal(resume, calls > 0);
+      calls++;
+      retry = nextExporter24LookupRetry('candidate', retry, clock.now());
+      db.prepare("INSERT INTO runs VALUES (?, 'failed', 'qualify', ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state")
+        .run('exporter-lookup', JSON.stringify({ exporterLookupRetry: retry }));
+      resilience.failure('exporter-lookup', 'qualify', { kind: 'exporter', reason: '429', retryable: false });
+      return 1;
+    },
+  };
+  const first = createLoopOrchestrator(options);
+  const interrupted = first.start(); await tick();
+  assert.equal(calls, 1);
+  await clock.advance(30_000);
+  first.close();
+  assert.equal(await interrupted, 'stopped');
+  const restarted = createLoopOrchestrator(options);
+  const done = restarted.start(); await tick();
+  for (const [index, ms] of [30_000, 300_000, 600_000, 900_000].entries()) {
+    assert.equal(resilience.circuit(pageScope), undefined);
+    assert.equal(db.prepare('SELECT status FROM loop_jobs').get().status, 'exporter_wait');
+    await clock.advance(ms - 1);
+    assert.equal(calls, index + 1);
+    await clock.advance(1);
+    assert.equal(calls, index + 2);
+  }
+  assert.equal(await done, 'manual');
+  assert.equal(calls, 5);
+  db.close();
+});
+
+test('a logo-only X page during comment export can resume after the page probe', async () => {
+  const { db, resilience, clock } = setup();
+  let calls = 0;
+  const loop = createLoopOrchestrator({ db, pageScope, runId: 'logo-export', ...clock,
+    probe: async () => true,
+    execute: async ({ resume }) => {
+      calls++;
+      if (!resume) {
+        db.prepare("INSERT INTO runs VALUES ('logo-export','failed','export','{}')").run();
+        resilience.open(pageScope, 'X 页面加载超时，只显示 X Logo');
+        resilience.failure('logo-export', 'export', { kind: 'page_logo', reason: 'X Logo', retryable: false });
+        return 1;
+      }
+      db.prepare("UPDATE runs SET status='completed',stage='done'").run();
+      return 0;
+    },
+  });
+  const done = loop.start(); await tick();
+  assert.equal(calls, 1);
+  assert.equal(db.prepare('SELECT status FROM loop_jobs').get().status, 'cooldown');
+  await clock.advance(900_000);
+  assert.equal(await done, 'completed');
+  assert.equal(calls, 2);
+  assert.equal(resilience.circuit(pageScope).state, 'closed');
+  db.close();
 });
 
 test('an explicit comment export restart waits for X recovery and resumes the saved run', async () => {

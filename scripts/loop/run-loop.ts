@@ -8,7 +8,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdir } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { resolve } from 'node:path';
 import { connectTestingBrowser } from '../browser/browser-connection.ts';
+import { withExporterLock } from '../browser/exporter-lock.ts';
+import { sharedBrowserPort } from '../browser/shared-browser.ts';
 import { findBloggerPosts, getCollectorPage } from '../replies/reply-export.ts';
 import { ResilienceStore } from './resilience.ts';
 import { createLoopOrchestrator } from './loop-orchestrator.ts';
@@ -37,8 +40,11 @@ const username = args.username ?? state.browserUsername;
 const telemetry = monitorProcess(accountId, 'scheduler');
 telemetry.stage('准备采集调度');
 console.log(`队列任务 ID：${runId}`);
+const taskLock = accountId && sharedBrowserPort(accountId) ? resolve('.data', `browser-task-${accountId}.lock`) : undefined;
+const withPageTask = <T>(action: () => Promise<T>): Promise<T> =>
+  taskLock ? withExporterLock(action, { lockPath: taskLock, timeoutMs: Infinity }) : action();
 /** 启动单轮子进程；探测模式只允许一次新的关注请求。 */
-const execute = ({ resume, probe = false }) => new Promise<number>((resolve, reject) => {
+const execute = ({ resume, probe = false }) => withPageTask(() => new Promise<number>((resolve, reject) => {
   telemetry.stage(probe ? '执行限流恢复探测' : '等待采集步骤完成', 'waiting');
   const childArgs = ['scripts/loop/loop-run.ts', ...(resume ? ['--resume', runId] : ['--run-id', runId]),
     ...(args.accountId ? ['--account-id', args.accountId] : []), ...(args.username ? ['--username', args.username] : []),
@@ -49,7 +55,7 @@ const execute = ({ resume, probe = false }) => new Promise<number>((resolve, rej
   const child = spawn(process.execPath, childArgs, { stdio: 'inherit' });
   child.once('error', reject);
   child.once('exit', code => resolve(code ?? 1));
-});
+}));
 /** 对博主帖子读取阶段执行只读探测，并拒绝带限流提示的结果。 */
 async function probe(row) {
   telemetry.stage('执行限流恢复探测');
@@ -91,7 +97,7 @@ async function hasUncertain(row) {
   } catch { return true; }
   finally { follows?.close(); }
 }
-const loop = createLoopOrchestrator({ db, runId, pageScope, execute, probe, hasUncertain, resumeCommentExport: Boolean(args.resumeId), onLog: message => {
+const loop = createLoopOrchestrator({ db, runId, pageScope, execute, probe: row => withPageTask(() => probe(row)), hasUncertain, resumeCommentExport: Boolean(args.resumeId), onLog: message => {
   telemetry.stage(message, /冷却|分钟后|等待/.test(message) ? 'waiting' : 'running');
   console.log(message);
 } });

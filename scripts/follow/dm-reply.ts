@@ -18,53 +18,55 @@ export function ensureHello(text: string): string {
 }
 
 const CONTACT = '+852 5712 7467';
-const hasContact = (text: string) => text.replace(/\D/g, '').includes('85257127467');
+const hasContact = (text: string) => /\b852[\s().-]*5712[\s().-]*7467\b/.test(text);
+const mentionsWhatsApp = (text: string) => /\bwhats\s*app\b/i.test(text);
+const MAX_GUIDANCE_RETRIES = 3;
+const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
+
+type Conversation = Array<{ role: string; text: string }>;
+type DmInput = { stage: '回关后的第一条私信'; username: string } | { stage: '收到对方消息后的回复'; messages: Conversation };
+
+async function completeDm(client: any, input: DmInput, temperature: number, maxTokens: number): Promise<string> {
+  const messages = [
+    { role: 'system', content: readFileSync(new URL('./dm-skill.md', import.meta.url), 'utf8') },
+    { role: 'user', content: JSON.stringify(input) },
+  ];
+  let revision: typeof messages = [];
+  for (let attempt = 0; attempt <= MAX_GUIDANCE_RETRIES; attempt++) {
+    const response = await client.chat.completions.create({
+      model: process.env.LLM_MODEL, stream: false, temperature, max_tokens: maxTokens,
+      ...shortReplyOptions(), messages: [...messages, ...revision],
+    });
+    const choice = response.choices?.[0];
+    const text = choice?.message?.content?.trim();
+    if (choice?.finish_reason !== 'stop' || !text) {
+      const reason = ['stop', 'length', 'content_filter', 'tool_calls', 'function_call'].includes(choice?.finish_reason) ? choice.finish_reason : 'missing';
+      throw Object.assign(new Error('模型未返回完整私信'), { completionReason: reason });
+    }
+    if (input.stage !== '回关后的第一条私信') return text;
+    const welcome = ensureHello(text);
+    const segments = Array.from(sentences.segment(welcome));
+    if (segments.length === 1 && mentionsWhatsApp(welcome) && hasContact(welcome)) return welcome;
+    revision = [
+      { role: 'assistant', content: text },
+      { role: 'user', content: `请重写为一句英文，从 hello 开始，在同一句感谢关注并邀请对方添加 WhatsApp 客服 ${CONTACT}，只输出这句正文。` },
+    ];
+  }
+  throw Object.assign(new Error('重试后仍缺少有效的 WhatsApp 引导'), { code: 'DM_WHATSAPP_GUIDANCE_MISSING' });
+}
 
 /** 使用 LLM 生成一句简短的欢迎私信，首句固定为 "hello"。 */
-export async function generateDmReply(client: any, follower: { username: string }, stage: '回关后的第一条私信' | '一次性欢迎' = '回关后的第一条私信'): Promise<string> {
-  if (stage === '一次性欢迎') {
+export async function generateDmReply(client: any, follower: { username: string }): Promise<string> {
+  if (!client) {
     const name = /^[A-Za-z0-9_]{1,15}$/.test(follower.username) ? ` @${follower.username}` : '';
     return `hello${name}, thanks for following and please add our customer service on WhatsApp at ${CONTACT} if you are interested in clothing.`;
   }
-  const response = await client.chat.completions.create({
-    model: process.env.LLM_MODEL,
-    stream: false,
-    temperature: 0.8,
-    max_tokens: 200,
-    ...shortReplyOptions(),
-    messages: [
-      { role: 'system', content: readFileSync(new URL('./dm-skill.md', import.meta.url), 'utf8') },
-      { role: 'user', content: JSON.stringify({ stage, username: follower.username }) },
-    ],
-  });
-  const choice = response.choices?.[0];
-  if (choice?.finish_reason !== 'stop' || !choice.message?.content?.trim()) {
-    const reason = ['stop', 'length', 'content_filter', 'tool_calls', 'function_call'].includes(choice?.finish_reason) ? choice.finish_reason : 'missing';
-    throw Object.assign(new Error('模型未返回完整私信'), { completionReason: reason });
-  }
-  const text = ensureHello(choice.message.content.trim());
-  return /whats\s*app/i.test(text) || hasContact(text) ? 'hello, thanks for following and nice to connect with you!' : text;
+  return completeDm(client, { stage: '回关后的第一条私信', username: follower.username }, 0.8, 200);
 }
 
 /** 根据本账号与对方的已记录对话生成后续回复。 */
-export async function generateCustomerReply(client: any, messages: Array<{ role: string; text: string }>, stage: '第二条引导' | '引导后回复' = '引导后回复'): Promise<string> {
-  const response = await client.chat.completions.create({
-    model: process.env.LLM_MODEL, stream: false, temperature: 0.7, max_tokens: 250,
-    ...shortReplyOptions(),
-    messages: [
-      { role: 'system', content: readFileSync(new URL('./dm-skill.md', import.meta.url), 'utf8') },
-      { role: 'user', content: JSON.stringify({ stage, messages }) },
-    ],
-  });
-  const choice = response.choices?.[0];
-  if (choice?.finish_reason !== 'stop' || !choice.message?.content?.trim()) {
-    const reason = ['stop', 'length', 'content_filter', 'tool_calls', 'function_call'].includes(choice?.finish_reason) ? choice.finish_reason : 'missing';
-    throw Object.assign(new Error('模型未返回完整私信'), { completionReason: reason });
-  }
-  const text = choice.message.content.trim();
-  return stage === '第二条引导' && !hasContact(text)
-    ? `${text} For more information, please add our customer service on WhatsApp at ${CONTACT}.`
-    : text;
+export async function generateCustomerReply(client: any, messages: Conversation): Promise<string> {
+  return completeDm(client, { stage: '收到对方消息后的回复', messages }, 0.7, 250);
 }
 
 /** 封装仅连接本机授权服务发送私信的客户端。 */
@@ -85,17 +87,29 @@ export class LocalDmClient {
       headers: { 'X-Local-Request': '1', Origin: this.origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({ recipient_id: recipientId, text }),
       signal: AbortSignal.timeout(30000),
+    }).catch(error => {
+      if (error?.cause?.code === 'ECONNREFUSED') {
+        throw Object.assign(new Error('无法连接本地私信 API', { cause: error }), { code: 'local_service_offline' });
+      }
+      throw error;
     });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) {
-      const error = new Error(body.error || `本地服务错误 (${response.status})`) as Error & { status: number; retryAfter: string | null };
-      error.status = response.status;
-      error.retryAfter = response.headers.get('retry-after');
-      throw error;
+      throw Object.assign(new Error(body.error || `本地服务错误 (${response.status})`), {
+        status: response.status, code: body.code, retryAfter: response.headers.get('retry-after'),
+      });
     }
     if (body.errors?.length || typeof body.data?.dm_event_id !== 'string') throw new Error('私信发送结果不完整，请人工核查');
     return body;
   }
+}
+
+/** 仅在 API 明确没有发送时允许同一条私信切到网页。 */
+export function dmApiUnavailable(error: unknown): boolean {
+  const failure = error as { status?: number; code?: string } | null;
+  if (!failure || failure.code === 'account_suspended') return false;
+  return failure.status === 402 || failure.status === 401 ||
+    ['dm_api_unavailable', 'follow_api_unavailable', 'local_service_offline'].includes(failure.code ?? '');
 }
 
 /** 回关私信串行分发器：按粉丝 ID 去重，失败只记录不阻塞，链式执行。 */

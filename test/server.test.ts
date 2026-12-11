@@ -3,11 +3,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { setTimeout as delay } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { AccountStore } from '../src/account-store.ts';
 
@@ -17,7 +18,6 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
   let suspended = false;
   let bitOpen = true;
   let rejectBitDelete = true;
-  let createdBitWindow: { name: string; userName: string; password: string; faSecretKey: string } | undefined;
   const bitActions: string[] = [];
   const calls: string[] = [];
   const mock = createServer(async (req, res) => {
@@ -175,9 +175,11 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
       assert.equal(url.searchParams.get("max_results"), "500");
       assert.equal(url.searchParams.get("pagination_token"), "next page");
       assert.equal(req.headers.authorization, "Bearer new1");
+      const relationship = url.searchParams.get("user.fields");
+      assert.ok(relationship === null || relationship === "connection_status");
       res.end(
         JSON.stringify({
-          data: [{ id: "42" }],
+          data: [{ id: "42", ...(relationship ? { connection_status: ["followed_by"] } : {}) }],
           meta: { result_count: 1, next_token: "next2" },
         }),
       );
@@ -209,15 +211,6 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
       let body = '';
       for await (const chunk of req) body += chunk;
       const params = JSON.parse(body);
-      if (url.pathname === '/browser/update') {
-        createdBitWindow = params;
-        res.end(JSON.stringify({ success: true, data: { id: 'created-window' } }));
-        return;
-      }
-      if (url.pathname === '/browser/detail' && params.id === 'created-window') {
-        res.end(JSON.stringify({ success: true, data: createdBitWindow }));
-        return;
-      }
       if (url.pathname === '/browser/pids/alive') {
         res.end(JSON.stringify({ success: true, data: bitOpen && params.ids.includes('window2') ? { window2: 1234 } : {} }));
         return;
@@ -380,26 +373,9 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
 
     // Cookie 导入页与本地导入接口。
     assert.equal((await fetch(`${base}/cookies`)).status, 200);
-    const loginTest = `${base}/api/browser/login-test`;
-    const invalidLogin = JSON.stringify({ credentials: 'Alice----fixture-password----654321' });
-    assert.equal((await fetch(loginTest, { method: 'POST', headers: { ...settingsHeaders, Origin: 'https://example.org' }, body: invalidLogin })).status, 403);
-    const badLogin = await fetch(loginTest, { method: 'POST', headers: settingsHeaders, body: invalidLogin });
-    assert.equal(badLogin.status, 400);
-    assert.match(await badLogin.text(), /^\{"error":"2FA 请填写 Base32[^"0-9]+"\}$/);
-    const createWindow = `${base}/api/browser/create-window`;
-    const fixture = { userName: 'Alice', password: 'fixture----password', faSecretKey: 'JBSWY3DPEHPK3PXP' };
-    const bitRequest = { method: 'POST', headers: settingsHeaders, body: JSON.stringify({ credentials: `@${fixture.userName}----${fixture.password}----${fixture.faSecretKey.toLowerCase()}` }) };
-    assert.equal((await fetch(createWindow, { ...bitRequest, headers: { ...settingsHeaders, Origin: 'https://example.org' } })).status, 403);
-    assert.equal((await fetch(createWindow, { ...bitRequest, body: invalidLogin })).status, 400);
-    assert.equal(createdBitWindow, undefined);
-    const created = await fetch(createWindow, bitRequest);
-    assert.equal(created.status, 201);
-    const createdResult = await created.json() as any;
-    assert.match(createdResult.name, /^x-bot-x-alice-[a-f0-9]{8}$/);
-    assert.deepEqual(createdResult, { id: 'created-window', name: createdResult.name, verified: true, message: '窗口已创建，三项凭据已核对。' });
-    assert.equal(createdBitWindow?.userName, fixture.userName);
-    assert.equal(createdBitWindow?.password, fixture.password);
-    assert.equal(createdBitWindow?.faSecretKey, fixture.faSecretKey);
+    for (const endpoint of ['login-test', 'create-window']) {
+      assert.equal((await fetch(`${base}/api/browser/${endpoint}`, { method: 'POST', headers: settingsHeaders, body: '{}' })).status, 404);
+    }
     const cookieStatus = await fetch(`${base}/api/cookies`, { headers: header });
     assert.equal(cookieStatus.status, 200);
     assert.equal(((await cookieStatus.json()) as any).accounts.every((item: any) => item.hasCookie === false), true);
@@ -560,6 +536,11 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
       { headers: header },
     );
     assert.equal(((await followers.json()) as any).meta.next_token, "next2");
+    const followerRelationships = await fetch(
+      `${base}/api/accounts/1/users/123/followers?max_results=500&pagination_token=next%20page&user.fields=connection_status`,
+      { headers: header },
+    );
+    assert.deepEqual(((await followerRelationships.json()) as any).data[0].connection_status, ["followed_by"]);
     assert.equal(
       (await fetch(`${base}/api/accounts/1/users/123/followers?max_results=1001`, { headers: header })).status,
       400,
@@ -637,7 +618,7 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
     const lookupBrowser = async () => await (await fetch(`${usernameUrl}/browser-status`, { headers: header })).json() as any;
     assert.equal((await fetch(`${usernameUrl}/browser-status`)).status, 403);
     assert.equal((await fetch(`${base}/api/accounts/by-username/unknown/browser-status`, { headers: header })).status, 404);
-    assert.equal((await lookupBrowser()).windowStatus, 'open');
+    assert.equal((await lookupBrowser()).browserReady, false);
     const savePin = (pin: string | null) => fetch(`${usernameUrl}/xchat-pin`, { method: 'POST', headers: header, body: JSON.stringify({ pin }) });
     assert.equal((await savePin('0042')).status, 200);
     const storedPin = new AccountStore(dir);
@@ -676,5 +657,83 @@ test("multi-account PKCE, persistence, refresh and follower pagination", async (
     child.kill();
     mock.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("cookie-only accounts can start from the console without an OAuth app", async () => {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const port = (probe.address() as { port: number }).port;
+  await new Promise<void>(done => probe.close(() => done()));
+  const base = `http://127.0.0.1:${port}`;
+  const cwd = mkdtempSync(join(tmpdir(), "x-cookie-only-test-"));
+  const dir = join(cwd, ".data");
+  symlinkSync(resolve("scripts"), join(cwd, "scripts"), "dir");
+  const child = spawn(process.execPath, [resolve("src/server.ts")], {
+    cwd,
+    env: {
+      ...process.env,
+      NODE_ENV: "test",
+      PORT: String(port),
+      X_CLIENT_ID: "",
+      X_CLIENT_SECRET: "",
+      X_REDIRECT_URI: "",
+      X_COOKIE_FILE: "",
+      X_API_ENABLED: "true",
+      X_BROWSER_EXECUTABLE: join(cwd, "missing-chromium"),
+      X_TEST_DATA_DIR: dir,
+      X_TEST_API_BASE: "http://127.0.0.1:1",
+      BITBROWSER_API_URL: "http://127.0.0.1:1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = once(child, "exit");
+  try {
+    await Promise.race([once(child.stdout!, "data"), exited.then(() => { throw new Error("server exited early"); })]);
+    const header = { "X-Local-Request": "1" };
+    const headers = { ...header, Origin: base, "Content-Type": "application/json" };
+    const request = (path: string, body: unknown) => fetch(base + path, {
+      method: "POST", headers, body: JSON.stringify(body), redirect: "manual",
+    });
+    const accountsPage = await (await fetch(base + "/cookies")).text();
+    assert.match(accountsPage, /OAuth 授权（可选）/);
+    assert.doesNotMatch(accountsPage, /比特浏览器窗口与登录/);
+    assert.equal((await request("/oauth/start", {})).status, 503);
+
+    const imported = await request("/api/cookies/import", [
+      { name: "auth_token", value: "test-auth-token" }, { name: "ct0", value: "test-ct0" }, { name: "twid", value: "u%3D42" },
+    ]);
+    assert.equal(imported.status, 200);
+    assert.deepEqual(await imported.json(), {
+      imported: 1, failed: 0, results: [{ accountId: "42", username: "", ok: true, cookies: 3 }],
+    });
+    const rejected = await request("/api/cookies/import", { accountId: "42", cookie: { auth_token: "different", ct0: "different", twid: "u=43" } });
+    assert.equal((await rejected.json() as any).failed, 1);
+    assert.match(readFileSync(join(dir, "cookies", "42.json"), "utf8"), /test-auth-token/);
+
+    const consoleData = await (await fetch(base + "/api/console", { headers: header })).json() as any;
+    assert.deepEqual(consoleData.accounts.map(account => [account.id, account.authorized, account.canStart]), [["42", false, true]]);
+    const apiAccounts = await (await fetch(base + "/api/accounts", { headers: header })).json() as any;
+    assert.deepEqual(apiAccounts.accounts, []);
+    assert.equal((await fetch(base + "/api/accounts/42/me", { headers: header })).status, 404);
+    assert.equal((await request("/api/accounts/42/xchat-pin", { pin: "0042" })).status, 200);
+    assert.equal((await request("/api/console/42/start", { confirm: true })).status, 202);
+
+    const logPath = join(dir, "console-loops", "42.log");
+    const deadline = Date.now() + 5000;
+    let log = "";
+    while (Date.now() < deadline) {
+      log = readFileSync(logPath, "utf8");
+      if (log.includes("未安装 Playwright Chromium")) break;
+      await delay(50);
+    }
+    assert.match(log, /未安装 Playwright Chromium/);
+    assert.doesNotMatch(log, /比特|未找到已授权账号/);
+    await request("/api/console/42/stop", {});
+  } finally {
+    child.kill();
+    await exited;
+    rmSync(cwd, { recursive: true, force: true });
   }
 });

@@ -26,3 +26,23 @@ test('enforces capacity, waits for release, and recovers stale slots', async () 
     d(); db.close();
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test('same-account browser tasks wait without taking a slot from another account', { timeout: 5000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'xbot-account-slots-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const options = { path: join(dir, 'slots.sqlite'), limit: 2, pollMs: 5, exclusiveAccount: true };
+  const collector = await acquireBrowserSlot('1', options);
+  const waiting = Promise.withResolvers<'account' | 'capacity'>();
+  const outbox = acquireBrowserSlot('1', { ...options, onWait: waiting.resolve });
+  try {
+    assert.equal(await waiting.promise, 'account');
+    const other = await acquireBrowserSlot('2', options);
+    assert.notEqual(other.slot, collector.slot);
+    try {
+      collector();
+      const follow = await outbox;
+      try { assert.equal(follow.slot, collector.slot); }
+      finally { follow(); }
+    } finally { other(); }
+  } finally { collector(); }
+});

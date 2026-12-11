@@ -5,6 +5,9 @@ import { actionDelay, pageAction } from '../browser/action-delay.ts';
 import { usesPageDownloads } from '../browser/browser-connection.ts';
 import { saveBitBrowserCsv } from '../browser/bitbrowser-download.ts';
 import { bindTaskPage, getTaskPage } from '../browser/task-pages.ts';
+import { waitForXPageContent } from '../browser/x-page-logo.ts';
+import { bitBrowserHeadless } from '../browser/bitbrowser-client.ts';
+import { ensureCommentCratePermission } from '../browser/commentcrate-permission.ts';
 
 // 此对象只在浏览器扩展的页面执行上下文中存在，不在 Node 进程中使用。
 declare const chrome: any;
@@ -42,20 +45,17 @@ async function collectPosts(page, guard, limit = 10, author?: string) {
   let unchanged = 0;
   for (let i = 0; i < 20 && posts.size < limit && unchanged < 4; i++) {
     await guard();
-    const articles = page.getByTestId('tweet');
-    const n = await articles.count();
-    const before = posts.size;
-    for (let j = 0; j < n && posts.size < limit; j++) {
-      const article = articles.nth(j);
+    const articles = await page.getByTestId('tweet').evaluateAll((items: Element[]) => items.flatMap(article => {
       // The timestamp link identifies the outer post, unlike embedded quoted posts.
-      const link = article.locator('a:has(time)').first();
-      const href = await link.getAttribute('href').catch(() => null);
-      if (!href || !/^\/[^/]+\/status\/\d+$/.test(href) || posts.has(href)) continue;
+      const href = article.querySelector('a:has(time)')?.getAttribute('href');
+      const reply = article.querySelector<HTMLElement>('[data-testid="reply"]');
+      return href && reply ? [{ href, visible: reply.innerText, label: reply.getAttribute('aria-label') }] : [];
+    }));
+    const before = posts.size;
+    for (const { href, visible, label } of articles) {
+      if (posts.size >= limit) break;
+      if (!/^\/[^/]+\/status\/\d+$/.test(href) || posts.has(href)) continue;
       if (author && !href.toLowerCase().startsWith(`/${author.toLowerCase()}/status/`)) continue;
-      const reply = article.getByTestId('reply').first();
-      if (!await reply.count()) continue;
-      const visible = (await reply.innerText()).trim();
-      const label = await reply.getAttribute('aria-label');
       const count = parseReplyCount(visible) ?? parseReplyCount(label);
       posts.set(href, { url: `https://x.com${href}`, replies: count });
     }
@@ -63,7 +63,8 @@ async function collectPosts(page, guard, limit = 10, author?: string) {
     if (posts.size < limit) {
       await actionDelay(page);
       await guard();
-      await page.mouse.wheel(0, 1300);
+      // 同一窗口的通知和聊天页可能成为活动标签，后台页的鼠标滚轮会卡住。
+      await page.evaluate(() => window.scrollBy({ top: 1300, behavior: 'instant' }));
       await page.waitForTimeout(1800);
     }
   }
@@ -75,9 +76,9 @@ export async function findBloggerPosts(page, blogger, guard = () => {}) {
   if (!/^[A-Za-z0-9_]{1,15}$/.test(blogger)) throw new Error('博主用户名无效');
   await actionDelay(page);
   await guard();
-  await page.goto(`https://x.com/${blogger}`, { waitUntil: 'domcontentloaded' });
+  await page.goto(`https://x.com/${blogger}`, { waitUntil: 'domcontentloaded', timeout: 30000 });
   await page.evaluate(key => sessionStorage.setItem(key, '1'), TAB_MARKER);
-  await page.getByTestId('tweet').first().waitFor({ timeout: 30000 });
+  await waitForXPageContent(page, page.getByTestId('tweet').locator('a:has(time)').first(), 30000, 'attached');
   return collectPosts(page, guard, 10, blogger);
 }
 
@@ -135,6 +136,7 @@ async function scanAndExportOnce(page, post, outputDir, guard) {
   await guard();
   await page.goto(post.url, { waitUntil: 'domcontentloaded' });
   await guard();
+  await waitForXPageContent(page, page.locator('[data-testid="primaryColumn"]').first(), 15000);
   await pageAction(() => page.bringToFront(), page);
   const postText = await page.locator('[data-testid="tweetText"]').first().innerText({ timeout: 5000 }).catch(() => '');
   // 帖子上的回复计数用于说明扩展实际扫到多少（X 的计数包含页面上未展开/被折叠的回复）。
@@ -145,18 +147,21 @@ async function scanAndExportOnce(page, post, outputDir, guard) {
     await guard();
     helper = await pageAction(() => context.newPage());
     await pageAction(() => helper.goto(`chrome-extension://${EXTENSION_ID}/popup/popup.html`), helper);
+    await ensureCommentCratePermission(helper, { headless: bitBrowserHeadless() });
     await pageAction(() => page.bringToFront(), page);
     // The extension itself injects its normal scripts only with previously granted site access.
     await actionDelay(helper);
     const tabId = await helper.evaluate(async expectedId => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      const url = tab?.url ? new URL(tab.url) : null;
-      if (!tab?.id || url?.origin !== 'https://x.com' || url.pathname.split('/').filter(Boolean).at(-1) !== expectedId) {
-        throw new Error('当前 X 标签页与待导出的帖子不匹配');
-      }
+      const tabs = await chrome.tabs.query({ currentWindow: true });
+      const matches = tabs.filter(tab => {
+        const url = tab.url ? new URL(tab.url) : null;
+        return url?.origin === 'https://x.com' && /^\/(?:[\w]+|i\/web)\/status\/\d+\/?$/.test(url.pathname) &&
+          url.pathname.split('/').filter(Boolean).at(-1) === expectedId;
+      });
+      if (matches.length !== 1 || !matches[0].id) throw new Error('无法唯一确认待导出的帖子标签页');
+      const [tab] = matches;
       const platform = globalThis.CommentCrate.platformsMeta.PLATFORMS.find(p => p.id === 'x');
       const perms = globalThis.CommentCrate.permissions.create(chrome);
-      if (!await perms.has(platform)) throw new Error('CommentCrate 尚未获得 X 访问权限');
       try { await chrome.tabs.sendMessage(tab.id, { type: 'cc:status' }); }
       catch { await perms.inject(tab.id, platform); }
       return tab.id;
@@ -211,6 +216,12 @@ async function scanAndExportOnce(page, post, outputDir, guard) {
       await guard();
       current = await status();
       if (current.state === 'done' || current.state === 'error') break;
+      if (current.state === 'waiting_visible') {
+        await page.bringToFront();
+        quietSince = Date.now();
+        await page.waitForTimeout(1000);
+        continue;
+      }
       const count = Number(current.count) || 0;
       if (count > lastCount) { lastCount = count; quietSince = Date.now(); }
       else if (lastCount > 0 && Date.now() - quietSince >= 5000) {

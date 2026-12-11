@@ -1,4 +1,4 @@
-/** 从已授权账号中选出有 cookie 文件、可尝试自动登录的候选。 */
+/** 选出有 Cookie 文件、可尝试自动登录的账号。 */
 import type { AccountRecord } from '../../src/account-store.ts';
 
 export function selectCookieAccounts(
@@ -6,6 +6,6 @@ export function selectCookieAccounts(
   hasCookie: (accountId: string) => boolean,
 ): AccountRecord[] {
   return accounts.filter((account) =>
-    Boolean(account.uuid) && account.authenticated && !account.invalid && hasCookie(account.uuid!),
+    Boolean(account.uuid) && !account.invalid && hasCookie(account.uuid!),
   );
 }

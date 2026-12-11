@@ -20,18 +20,19 @@ test('accepts only a unique Google Chrome listener', async () => {
   await assert.rejects(verifyTestingListener(9222, runner(testing), 'linux'), /macOS/);
 });
 
-test('比特内核拒绝浏览器级下载设置时，重连时保留浏览器默认设置', async () => {
+test('每条比特 CDP 连接都保留浏览器下载设置并使用页面下载', async () => {
+  const endpoint = 'ws://127.0.0.1:9000/devtools/browser/mock';
   const options = [];
-  const browser = {} as Awaited<ReturnType<typeof chromium.connectOverCDP>>;
-  const connect = (async (_endpoint: string, opts: object) => {
+  const connect = (async (url: string, opts: object) => {
+    assert.equal(url, endpoint);
     options.push(opts);
-    if (options.length === 1) throw new Error('Protocol error (Browser.setDownloadBehavior): Browser context management is not supported.');
-    return browser;
+    return {};
   }) as typeof chromium.connectOverCDP;
-  const result = await connectBitBrowserCDP('ws://127.0.0.1:9000/devtools/browser/mock', 1000, connect);
-  assert.equal(result, browser);
-  assert.equal(usesPageDownloads(result), true);
-  assert.deepEqual(options, [{ timeout: 1000 }, { timeout: 1000, noDefaults: true, isLocal: true }]);
+  const owner = await connectBitBrowserCDP(endpoint, 1000, connect);
+  const worker = await connectBitBrowserCDP(endpoint, 1000, connect);
+  assert.equal(usesPageDownloads(owner), true);
+  assert.equal(usesPageDownloads(worker), true);
+  assert.deepEqual(options, Array(2).fill({ timeout: 1000, noDefaults: true, isLocal: true }));
 });
 
 test('比特浏览器仅接受指定窗口对应的 PID、资料目录和端口监听者', async () => {

@@ -1,5 +1,6 @@
 /** 批量导入 cookie：解析页面提交的条目并写入每个账号的 cookie 文件。 */
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { normalizeCookieJar, parseCookieHeader, parseNetscapeCookies, type XCookie } from './cookies.ts';
 
@@ -11,18 +12,22 @@ export type CookieImportEntry = {
 
 /** 从 cookie 的 twid（u%3D<id> 或 u=<id>）中提取 X 账号数字 ID。 */
 export function accountIdFromCookie(cookie: unknown): string | undefined {
+  cookie = parseCookieValue(cookie);
   const entries = Array.isArray(cookie)
     ? cookie
     : cookie && typeof cookie === 'object'
-      ? (Array.isArray((cookie as { cookies?: unknown }).cookies) ? (cookie as { cookies: unknown[] }).cookies : [cookie])
+      ? (Array.isArray((cookie as { cookies?: unknown }).cookies) ? (cookie as { cookies: unknown[] }).cookies : [
+        cookie, { name: 'twid', value: (cookie as { twid?: unknown }).twid },
+      ])
       : [];
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue;
     const record = entry as Record<string, unknown>;
     if (record.name !== 'twid' || typeof record.value !== 'string') continue;
+    if (typeof record.domain === 'string' && !/^(?:\.)?(?:x|twitter)\.com$/i.test(record.domain.trim())) continue;
     let value = record.value;
     try { value = decodeURIComponent(value); } catch {}
-    const match = value.match(/(?:^|[;&])u=(\d{1,19})/);
+    const match = value.match(/^"?u=(\d{1,19})"?$/);
     if (match) return match[1];
   }
   return undefined;
@@ -49,7 +54,6 @@ export function parseCookieValue(value: unknown): unknown {
   return parseCookieHeader(text);
 }
 
-/** 解析批量导入请求；接受数组或 { accounts: [...] }。 */
 /** 解析批量导入请求；直接接受扩展导出的单个 cookie 数组，或 { accountId, cookie } 包装。 */
 export function parseCookieImportPayload(payload: unknown): CookieImportEntry[] {
   // 用户直接粘贴 Chrome 扩展导出的 cookie 数组：从 twid 识别账号。
@@ -68,7 +72,7 @@ export function parseCookieImportPayload(payload: unknown): CookieImportEntry[] 
     ? payload
     : payload && typeof payload === 'object' && Array.isArray((payload as { accounts?: unknown }).accounts)
       ? (payload as { accounts: unknown[] }).accounts
-      : null;
+      : payload && typeof payload === 'object' && 'cookie' in payload ? [payload] : null;
   if (!list) throw new Error('请求格式无效：需要 cookie 数组、{ "accounts": [...] } 或 { accountId, cookie }');
   if (!list.length) throw new Error('没有可导入的账号');
   if (list.length > 500) throw new Error('一次最多导入 500 个账号');
@@ -90,10 +94,15 @@ export function parseCookieImportPayload(payload: unknown): CookieImportEntry[] 
 export function writeCookieFile(dataDir: string, accountId: string, cookie: unknown): { path: string; count: number; cookies: XCookie[] } {
   if (!/^\d{1,19}$/.test(accountId)) throw new Error('账号 ID 无效');
   const cookies = normalizeCookieJar(parseCookieValue(cookie));
+  const cookieAccountIds = cookies.map(entry => accountIdFromCookie([entry])).filter(Boolean);
+  if (cookieAccountIds.some(id => id !== accountId)) throw new Error('Cookie 中的 twid 与账号 ID 不一致');
   const dir = join(dataDir, 'cookies');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `${accountId}.json`);
-  writeFileSync(path, JSON.stringify({ cookies }, null, 2), { encoding: 'utf8', mode: 0o600 });
-  chmodSync(path, 0o600);
+  const temporary = join(dir, `.${accountId}.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temporary, JSON.stringify({ cookies }, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    renameSync(temporary, path);
+  } finally { rmSync(temporary, { force: true }); }
   return { path, count: cookies.length, cookies };
 }

@@ -79,6 +79,8 @@ function sameCloneTarget(left: CloneTarget, right: CloneTarget): boolean {
   return left.id && right.id ? left.id === right.id : left.username.toLowerCase() === right.username.toLowerCase();
 }
 
+export const followerBaselineColumnType = 'INTEGER NOT NULL DEFAULT 0 CHECK(follower_baseline_initialized IN (0, 1))';
+
 const SCHEMA = `CREATE TABLE IF NOT EXISTS accounts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   uuid TEXT UNIQUE,
@@ -97,6 +99,7 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS accounts (
   copied_from_name TEXT,
   copied_at TEXT,
   keywords TEXT,
+  follower_baseline_initialized ${followerBaselineColumnType},
   updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS clone_targets (
@@ -132,6 +135,7 @@ export class AccountStore {
     const columns = {
       copied_from_uuid: 'TEXT', copied_from_username: 'TEXT', copied_from_name: 'TEXT', copied_at: 'TEXT',
       keywords: 'TEXT', xchat_pin: 'TEXT', xchat_pin_blocked: 'INTEGER NOT NULL DEFAULT 0', invalid: 'INTEGER NOT NULL DEFAULT 0',
+      follower_baseline_initialized: followerBaselineColumnType,
     };
     const existingColumns = () => new Set((this.db.prepare('PRAGMA table_info(accounts)').all() as { name: string }[]).map(row => row.name));
     const initial = existingColumns();
@@ -228,6 +232,16 @@ export class AccountStore {
       .run(new Date().toISOString(), uuid);
   }
 
+  setBrowserReady(uuid: string, ready: boolean): void {
+    this.db.prepare('UPDATE accounts SET chrome_ready=?, updated_at=? WHERE uuid=? AND invalid=0')
+      .run(Number(ready), new Date().toISOString(), uuid);
+  }
+
+  setBrowserUsername(uuid: string, username: string): void {
+    this.db.prepare("UPDATE accounts SET username=?, updated_at=? WHERE uuid=? AND username='' AND invalid=0")
+      .run(username, new Date().toISOString(), uuid);
+  }
+
   isInvalid(uuid: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM accounts WHERE uuid=? AND invalid=1').get(uuid);
   }
@@ -253,12 +267,12 @@ export class AccountStore {
 
   /** PIN 单独读取，避免随普通账号对象流入接口和日志。 */
   getXChatPin(uuid: string): string | null {
-    const row = this.db.prepare('SELECT xchat_pin FROM accounts WHERE uuid=? AND authenticated=1').get(uuid) as { xchat_pin: string | null } | undefined;
+    const row = this.db.prepare('SELECT xchat_pin FROM accounts WHERE uuid=?').get(uuid) as { xchat_pin: string | null } | undefined;
     return row?.xchat_pin ? this.decrypt(row.xchat_pin) : null;
   }
 
   hasXChatPin(uuid: string): boolean {
-    return !!this.db.prepare('SELECT 1 FROM accounts WHERE uuid=? AND authenticated=1 AND xchat_pin IS NOT NULL').get(uuid);
+    return !!this.db.prepare('SELECT 1 FROM accounts WHERE uuid=? AND xchat_pin IS NOT NULL').get(uuid);
   }
 
   isXChatPinBlocked(uuid: string): boolean {
@@ -271,11 +285,17 @@ export class AccountStore {
 
   setXChatPin(uuid: string, pin: string | null): boolean {
     if (pin !== null && !/^\d{4}$/.test(pin)) throw new Error('PIN 必须是四位数字');
-    return !!this.db.prepare('UPDATE accounts SET xchat_pin=?, xchat_pin_blocked=0, updated_at=? WHERE uuid=? AND authenticated=1').run(pin === null ? null : this.encrypt(pin), new Date().toISOString(), uuid).changes;
+    return !!this.db.prepare('UPDATE accounts SET xchat_pin=?, xchat_pin_blocked=0, updated_at=? WHERE uuid=?').run(pin === null ? null : this.encrypt(pin), new Date().toISOString(), uuid).changes;
   }
 
   getByUsername(username: string): AccountRecord | undefined {
     const row = this.db.prepare("SELECT * FROM accounts WHERE username=? COLLATE NOCASE").get(username) as Row | undefined;
+    return row ? this.toRecord(row) : undefined;
+  }
+
+  getRegisteredByUsername(username: string): AccountRecord | undefined {
+    const row = this.db.prepare('SELECT * FROM accounts WHERE username=? COLLATE NOCASE AND uuid IS NOT NULL ORDER BY invalid, id DESC')
+      .get(username) as Row | undefined;
     return row ? this.toRecord(row) : undefined;
   }
 

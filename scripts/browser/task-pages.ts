@@ -1,7 +1,7 @@
 import type { BrowserContext, Page } from 'playwright';
 
 const marker = 'x-bot-page-role';
-type Role = 'main' | 'chat' | 'notifications' | 'identity';
+type Role = 'main' | 'chat' | 'notifications' | 'follow';
 const bound = new WeakMap<BrowserContext, Map<Role, Page>>();
 const pageRoles = new WeakMap<Page, Role>();
 
@@ -21,7 +21,7 @@ export async function bindTaskPage(context: BrowserContext, page: Page, role: Ro
 }
 
 /** Restore a named role across CDP connections. Unmarked tabs remain user-owned. */
-export async function getTaskPage(context: BrowserContext, role: Role): Promise<Page> {
+export async function getTaskPage(context: BrowserContext, role: Role, startupPage?: Page): Promise<Page> {
   const cached = bound.get(context)?.get(role);
   if (cached) {
     if (cached.isClosed()) throw new Error(`已绑定的 ${role} 页面已关闭`);
@@ -33,5 +33,5 @@ export async function getTaskPage(context: BrowserContext, role: Role): Promise<
       return bindTaskPage(context, page, role);
     }
   }
-  return bindTaskPage(context, await context.newPage(), role);
+  return bindTaskPage(context, startupPage ?? await context.newPage(), role);
 }

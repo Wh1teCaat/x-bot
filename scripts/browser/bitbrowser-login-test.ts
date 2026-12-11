@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import type { Browser, BrowserContext, Page } from 'playwright';
 import { readBrowserAccountPath } from '../account/account-readiness.ts';
-import { BitBrowserClient, type BitWindowCredentials } from './bitbrowser-client.ts';
+import { BitBrowserClient } from './bitbrowser-client.ts';
 import { closeBitBrowserWindow } from './bitbrowser-pool-state.ts';
 import { connectBitBrowserCDP } from './browser-connection.ts';
 
@@ -26,7 +26,7 @@ const messages = {
 type LoginStatus = keyof typeof messages;
 type Credentials = { username: string; password: string; secret: Buffer };
 
-export function parseBitWindowCredentials(input: unknown): BitWindowCredentials {
+function parseBitWindowCredentials(input: unknown) {
   if (typeof input !== 'string' || input.length > 2048 || /[\r\n\0]/.test(input)) throw new Error('每次输入一行，格式为 用户名----密码----2FA密钥');
   const first = input.indexOf('----'), last = input.lastIndexOf('----');
   if (first < 0 || last < first + 4) throw new Error('格式为 用户名----密码----2FA密钥');
@@ -53,15 +53,6 @@ export function parseLoginTestInput(input: unknown): Credentials {
     }
   }
   return { username, password, secret };
-}
-
-export async function createBitBrowserAccountWindow(credentials: BitWindowCredentials, apiUrl: string) {
-  const client = new BitBrowserClient(apiUrl);
-  await client.health();
-  const name = `x-bot-x-${credentials.username.toLowerCase()}-${randomBytes(4).toString('hex')}`;
-  const id = await client.createAccountWindow(name, credentials);
-  const verified = await client.verifyWindowCredentials(id, credentials).catch(() => false);
-  return { id, name, verified };
 }
 
 export function generateLoginCode(secret: Buffer, time = Date.now()): string {
