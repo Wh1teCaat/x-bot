@@ -1,5 +1,6 @@
 import type { Page } from 'playwright';
 import { actionDelay } from '../browser/action-delay.ts';
+import { clickBrowserElement } from '../browser/browser-interaction.ts';
 
 /** Click the first username suggestion that reflects the typed handle, waiting for X to refresh them. */
 export async function chooseFirstSuggestion(page: Page, original: string, owner: string): Promise<string> {
@@ -37,6 +38,11 @@ export async function chooseFirstSuggestion(page: Page, original: string, owner:
   const chosen = found.find(item => item.label.toLowerCase().startsWith(prefix)) ?? found[0];
   if (!chosen) throw new Error('未找到明确标记的用户名建议，请在 X 页面检查；未修改用户名');
   await actionDelay(page);
-  await options.nth(chosen.index).click();
+  const option = options.nth(chosen.index);
+  await clickBrowserElement(page, option, {
+    beforeCommit: async () => {
+      if ((await option.innerText()).trim().replace(/^@/, '') !== chosen.label) throw new Error('用户名建议已变化');
+    },
+  });
   return chosen.label;
 }

@@ -7,7 +7,13 @@ import { FollowStore } from '../../src/follow-store.ts';
 import { actionDelay } from '../browser/action-delay.ts';
 import { readBrowserAccountPath } from '../account/account-readiness.ts';
 import { waitForAccountAction } from './account-outbox-lock.ts';
-import { isXLogoOnly, waitForXPageContent, XPageLogoTimeout } from '../browser/x-page-logo.ts';
+import { gotoXPage, isXLogoOnly, waitForXPageContent, XPageLogoTimeout } from '../browser/x-page-logo.ts';
+import { runWithSelfHeal } from '../browser/llm/self-heal.ts';
+import { clickBrowserElement } from '../browser/browser-interaction.ts';
+
+function isSelfHealEnabled(): boolean {
+  return /^(true|1)$/i.test(process.env.LLM_BROWSER_SELF_HEAL ?? 'false');
+}
 
 const usernamePattern = /^[A-Za-z0-9_]{1,15}$/;
 const idPattern = /^\d{1,19}$/;
@@ -21,37 +27,60 @@ async function accountOnPage(page: Page, username: string) {
   if (href?.toLowerCase() !== `/${username.toLowerCase()}`) throw new BrowserFollowPaused('X 浏览器登录账号与关注队列不一致');
 }
 
+function relationLabelFor(username: string): RegExp {
+  return new RegExp(`^(?:Follow(?: back)?|Following|Unfollow|Cancel follow request(?: for)?|关注|回关|正在关注|取消关注|取消关注请求) @${username}$`, 'i');
+}
+
 function profileButton(page: Page, username: string): Locator {
   const column = page.getByTestId('primaryColumn');
-  const relationLabel = new RegExp(`^(?:Follow(?: back)?|Following|Unfollow|Cancel follow request(?: for)?|关注|回关|正在关注|取消关注|取消关注请求) @${username}$`, 'i');
+  const relationLabel = relationLabelFor(username);
   return column.getByRole('button', { name: relationLabel }).and(column.getByTestId(/^\d{1,19}-(?:follow|unfollow|cancelFollowRequest)$/i));
 }
 
-async function readProfile(page: Page, username: string) {
+async function readProfile(page: Page, username: string, fallbackId?: string) {
   await page.waitForURL(url => url.origin === 'https://x.com' && url.pathname.replace(/\/$/, '').toLowerCase() === `/${username.toLowerCase()}`, { timeout: 12000 });
-  const button = profileButton(page, username);
-  await waitForXPageContent(page, button, 10000);
-  const key = await button.getAttribute('data-testid');
+  const classicButton = profileButton(page, username);
+  const newUiButton = page.locator('main').getByRole('button', { name: relationLabelFor(username) }).first();
+  await waitForXPageContent(page, classicButton.or(newUiButton).first(), 10000);
+  const hasTestId = await classicButton.isVisible().catch(() => false);
+  const button = hasTestId ? classicButton : newUiButton;
+  const key = hasTestId ? await button.getAttribute('data-testid') : null;
   const label = await button.getAttribute('aria-label') ?? '';
   const text = await button.innerText();
-  const [, id, kind] = /^(\d{1,19})-(follow|unfollow|cancelFollowRequest)$/i.exec(key ?? '') ?? [];
+  const [, testIdUser, kind] = /^(\d{1,19})-(follow|unfollow|cancelFollowRequest)$/i.exec(key ?? '') ?? [];
+  let id = testIdUser;
+  if (!id) {
+    id = await page.evaluate(handle => {
+      for (const el of document.querySelectorAll('img[src*="profile_banners/"], link[imagesrcset*="profile_banners/"]')) {
+        const raw = el.getAttribute('src') || el.getAttribute('imagesrcset') || '';
+        const match = /\/profile_banners\/(\d{1,19})\//.exec(raw);
+        if (match) return match[1];
+      }
+      const html = document.documentElement?.innerHTML || '';
+      const bannerMatch = /\/profile_banners\/(\d{1,19})\//.exec(html);
+      if (bannerMatch) return bannerMatch[1];
+      const escaped = handle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const jsonMatch = new RegExp(`"(?:rest_id|id_str|userId)":"(\\d{1,19})"[^}]{0,400}"screen_name":"${escaped}"|"screen_name":"${escaped}"[^}]{0,400}"(?:rest_id|id_str|userId)":"(\\d{1,19})"`, 'i').exec(html);
+      return jsonMatch?.[1] || jsonMatch?.[2] || undefined;
+    }, username) ?? (fallbackId && idPattern.test(fallbackId) ? fallbackId : undefined);
+  }
   if (!id) throw new Error(`无法确认 @${username} 主页的数字 ID`);
-  const relation: Relation | undefined = /cancel follow request|取消关注请求/i.test(label) || /^(?:pending|requested|待批准|已请求)$/i.test(text.trim()) || /^cancelfollowrequest$/i.test(kind)
-    ? 'pending' : /^unfollow$/i.test(kind) || /^(?:following|正在关注) @/i.test(label) ? 'following' : undefined;
-  return { button, id, relation };
+  const relation: Relation | undefined = /cancel follow request|取消关注请求/i.test(label) || /^(?:pending|requested|待批准|已请求)$/i.test(text.trim()) || /^cancelfollowrequest$/i.test(kind ?? '')
+    ? 'pending' : /^unfollow$/i.test(kind ?? '') || /^(?:following|正在关注) @/i.test(label) || /^(?:following|正在关注)$/i.test(text.trim()) ? 'following' : undefined;
+  return { button, id, relation, hasTestId };
 }
 
 export async function verifyBrowserFollowing(page: Page, owner: string, targetUsername: string, targetId: string) {
   if (!usernamePattern.test(targetUsername) || !idPattern.test(targetId)) throw new Error('关注目标无效');
-  await page.goto(`https://x.com/${targetUsername}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
+  await gotoXPage(page, `https://x.com/${targetUsername}`, { waitUntil: 'domcontentloaded', timeout: 25_000 });
   await accountOnPage(page, owner);
-  const target = await readProfile(page, targetUsername);
+  const target = await readProfile(page, targetUsername, targetId);
   return target.id === targetId && target.relation === 'following';
 }
 
-async function openProfile(page: Page, username: string | undefined, targetId: string, expectedAccount: string, guard: Guard) {
+async function openProfile(page: Page, username: string | undefined, targetId: string, expectedAccount: string, guard: Guard, account?: string, signal?: AbortSignal) {
   const path = username ? `/${username}` : `/i/user/${targetId}`;
-  const response = await page.goto(`https://x.com${path}`, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(async error => {
+  const response = await gotoXPage(page, `https://x.com${path}`, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(async error => {
     await guard(page);
     throw error;
   });
@@ -65,7 +94,18 @@ async function openProfile(page: Page, username: string | undefined, targetId: s
     if (!username) throw new Error(`无法从数字 ID ${targetId} 打开目标主页`);
   }
   await accountOnPage(page, expectedAccount);
-  const profile = await readProfile(page, username).catch(async error => {
+  const effectiveSignal = signal ?? new AbortController().signal;
+  const profile = await runWithSelfHeal(
+    {
+      enabled: isSelfHealEnabled(),
+      page,
+      goal: `识别 @${username} 主页上的关注按钮`,
+      guard: () => Promise.resolve(guard(page)),
+      signal: effectiveSignal,
+      accountId: account,
+    },
+    () => readProfile(page, username!, targetId),
+  ).catch(async error => {
     await guard(page);
     throw error;
   });
@@ -73,7 +113,7 @@ async function openProfile(page: Page, username: string | undefined, targetId: s
   return { ...profile, username };
 }
 
-async function clickFollow(page: Page, button: Locator, changed: Locator, guard: Guard) {
+async function clickFollow(page: Page, button: Locator, changed: Locator, guard: Guard, signal: AbortSignal) {
   let submission: Promise<Response | null> | undefined;
   const observe = (request: Request) => {
     const url = new URL(request.url());
@@ -84,19 +124,12 @@ async function clickFollow(page: Page, button: Locator, changed: Locator, guard:
   };
   page.on('request', observe);
   try {
-    // 后台标签页可能没有渲染帧。核对控件后用键盘激活，避免等待鼠标点击所需的逐帧稳定性检查。
     await button.evaluate(element => {
       if (!(element instanceof HTMLButtonElement) || element.matches(':disabled') || element.closest('[inert], [aria-disabled="true"]')) {
         throw new Error('X 关注按钮不可用');
       }
-      element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
-      const { x, y, width, height } = element.getBoundingClientRect();
-      const hit = document.elementFromPoint(x + width / 2, y + height / 2);
-      if (!width || !height || getComputedStyle(element).visibility !== 'visible' || !hit || !element.contains(hit)) {
-        throw new Error('X 关注按钮不可见或被遮挡');
-      }
     }, undefined, { timeout: 10000 });
-    await button.press('Enter', { timeout: 10000 });
+    await clickBrowserElement(page, button, { timeout: 10_000, signal, guard: () => guard(page) });
     await guard(page);
     await waitForXPageContent(page, changed, 8000).catch(async error => {
       await guard(page);
@@ -133,11 +166,11 @@ export async function runGuardedBrowserFollowBatch(page: Page, account: string, 
     paused = false;
   };
   try {
-    await runBrowserFollowBatch(page, account, username, targets, guard, () => paused || signal.aborted || circuit.isBlocked());
+    await runBrowserFollowBatch(page, account, username, targets, guard, () => paused || signal.aborted || circuit.isBlocked(), '.data', signal);
   } finally { circuit.detach(); }
 }
 
-export async function runBrowserFollowBatch(page: Page, account: string, expectedAccount: string, targets: string[], guard: Guard, paused: () => boolean, dataDir = '.data') {
+export async function runBrowserFollowBatch(page: Page, account: string, expectedAccount: string, targets: string[], guard: Guard, paused: () => boolean, dataDir = '.data', signal?: AbortSignal) {
   const path = join(dataDir, 'following.sqlite');
   const box = new FollowOutbox(path), follows = new FollowStore(path);
   let lastFailure: Error | undefined;
@@ -155,7 +188,7 @@ export async function runBrowserFollowBatch(page: Page, account: string, expecte
         }
         await actionDelay(page);
         await guard(page);
-        const profile = await openProfile(page, queuedName, key, expectedAccount, guard);
+        const profile = await openProfile(page, queuedName, key, expectedAccount, guard, account, signal);
         const { id: targetId, username } = profile;
         if (targetId === account || (numericId && targetId !== key)) throw new Error('主页身份与队列中的数字 ID 不匹配');
         item = box.bindTarget(item, targetId);
@@ -181,7 +214,19 @@ export async function runBrowserFollowBatch(page: Page, account: string, expecte
           await waitForAccountAction(account, { root: dataDir });
           await guard(page);
           await accountOnPage(page, expectedAccount);
-          const current = await readProfile(page, username);
+          const effectiveSignal = signal ?? new AbortController().signal;
+          const current = await runWithSelfHeal(
+            {
+              enabled: isSelfHealEnabled(),
+              page,
+              goal: `重新定位 @${username} 的关注按钮`,
+              guard: () => Promise.resolve(guard(page)),
+              signal: effectiveSignal,
+              accountId: account,
+              dataDir,
+            },
+            () => readProfile(page, username, targetId),
+          );
           await guard(page);
           if (current.id !== targetId) throw new Error('点击前目标主页身份发生变化');
           if (current.relation) record(current.relation);
@@ -189,14 +234,27 @@ export async function runBrowserFollowBatch(page: Page, account: string, expecte
             if (!reserve()) throw new Error('该目标已被其他关注任务预留');
             // 浏览器可能等待窗口或逐个处理很久，按本批最后一次尝试延长冷却。
             box.schedule(account, Date.now() + FOLLOW_BATCH_INTERVAL_MS);
-            const followButton = current.button.and(page.getByTestId(`${targetId}-follow`))
-              .and(page.getByRole('button', { name: new RegExp(`^(?:Follow(?: back)?|关注|回关) @${username}$`, 'i') }));
+            const followRole = page.getByRole('button', { name: new RegExp(`^(?:Follow(?: back)?|关注|回关) @${username}$`, 'i') });
+            const followButton = current.hasTestId
+              ? current.button.and(page.getByTestId(`${targetId}-follow`)).and(followRole)
+              : current.button.and(followRole);
             const changedLabel = new RegExp(`^(?:Unfollow|Following|Cancel follow request(?: for)?|取消关注|正在关注|取消关注请求) @${username}$`, 'i');
             const changed = current.button.and(page.getByRole('button', { name: changedLabel }));
-            await clickFollow(page, followButton, changed, guard);
+            await runWithSelfHeal(
+              {
+                enabled: isSelfHealEnabled(),
+                page,
+                goal: `清理遮挡弹窗以便点击 @${username} 的关注按钮`,
+                guard: () => Promise.resolve(guard(page)),
+                signal: effectiveSignal,
+                accountId: account,
+                dataDir,
+              },
+              () => clickFollow(page, followButton, changed, guard, effectiveSignal),
+            );
             // 提交结束后用同一标签页重新读取真实关系。
             await guard(page);
-            const confirmed = await openProfile(page, username, targetId, expectedAccount, guard);
+            const confirmed = await openProfile(page, username, targetId, expectedAccount, guard, account, signal);
             if (!confirmed.relation || confirmed.id !== targetId) throw new Error('点击后未能确认关注状态');
             record(confirmed.relation);
           }

@@ -13,6 +13,12 @@ test('X API is opt-in and rejects ambiguous configuration', () => {
   assert.throws(() => validateConfig({ X_API_ENABLED: 'true' }), /类型/);
 });
 
+test('automatic blank profile setup is opt-in and requires a boolean setting', () => {
+  assert.equal(validateConfig({}).AUTO_SETUP_BLANK_PROFILE, false);
+  assert.equal(validateConfig({ AUTO_SETUP_BLANK_PROFILE: true }).AUTO_SETUP_BLANK_PROFILE, true);
+  assert.throws(() => validateConfig({ AUTO_SETUP_BLANK_PROFILE: 'true' }), /AUTO_SETUP_BLANK_PROFILE 类型错误/);
+});
+
 test('TOML settings validate types, reject secrets and prevent lost updates', () => {
   const dir = mkdtempSync(join(tmpdir(), 'xbot-config-')); const path = join(dir, 'config.toml');
   try {

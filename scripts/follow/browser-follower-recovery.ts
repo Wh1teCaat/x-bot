@@ -1,10 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { chromium, type BrowserContext } from 'playwright';
+import type { BrowserContext } from 'playwright';
 import { requireActiveAccount } from '../account/account-status.ts';
 import { assertBrowserOwner } from '../browser/browser-account-task.ts';
 import { accountIdFromCookie } from '../browser/cookie-import.ts';
+import { getBitBinding } from '../browser/bitbrowser-binding.ts';
 import { downloadExtension } from '../browser/download-extension.ts';
 import { XPORTER_EXTENSION_ID } from '../browser/extension-packages.ts';
 import { XPageCircuit } from '../browser/x-page-circuit.ts';
@@ -12,6 +10,7 @@ import { xPageScope } from '../browser/x-page-scope.ts';
 import { XPageLogoTimeout } from '../browser/x-page-logo.ts';
 import { openXPorter, readOwnXPorterFollowers } from '../browser/xporter.ts';
 import type { FollowEvent } from './activity-stream.ts';
+import { withBitBrowserActivityContext } from './browser-activity.ts';
 import { createFollowerRecovery, reconcileFollowerSnapshot } from './follower-recovery.ts';
 
 const site = 'https://x.com';
@@ -26,48 +25,30 @@ async function exportOwnFollowers(source: BrowserContext, accountId: string, use
   }
 
   const circuit = new XPageCircuit(xPageScope(accountId));
-  let profile: string | undefined, context: BrowserContext | undefined, closing: Promise<void> | undefined;
-  const closeContext = () => closing ??= context?.close().catch(() => {});
-  const onAbort = () => { void closeContext(); };
-  signal.addEventListener('abort', onAbort, { once: true });
   try {
     circuit.checkStartup();
     const extension = await downloadExtension(XPORTER_EXTENSION_ID);
-    signal.throwIfAborted();
-    profile = await mkdtemp(join(tmpdir(), 'xbot-xporter-'));
-    const executablePath = process.env.X_BROWSER_EXECUTABLE || chromium.executablePath().replace(
-      join(homedir(), 'Library', 'Caches', 'ms-playwright'), resolve('.data/playwright-browsers'),
-    );
-    const isolated = context = await chromium.launchPersistentContext(profile, {
-      executablePath, headless: true, chromiumSandbox: true, timeout: 30_000,
-      ignoreDefaultArgs: ['--disable-extensions', '--use-mock-keychain', '--password-store=basic'],
-      args: [`--disable-extensions-except=${extension}`, `--load-extension=${extension}`],
-    });
-    signal.throwIfAborted();
-    await isolated.addCookies(cookies);
-    const home = isolated.pages()[0] ?? await isolated.newPage();
-    circuit.attach(home, 'login');
-    await circuit.verifyStartup(async () => {
-      const response = await home.goto(`${site}/home`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-      if (!response?.ok()) throw new Error(`X 首页加载失败（HTTP ${response?.status() ?? '未知'}）`);
-      try { await assertBrowserOwner(home, username); }
-      catch (error) {
-        if (error instanceof XPageLogoTimeout) circuit.recordPageLimit(error.message);
-        throw error;
-      }
-    });
-    circuit.attach(home, 'followers-export');
-    const page = await openXPorter(isolated);
-    return await readOwnXPorterFollowers(page, accountId, username, () => {
-      signal.throwIfAborted();
-      circuit.guard();
-    });
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-    circuit.close();
-    try { await closeContext(); }
-    finally { if (profile) await rm(profile, { recursive: true, force: true, maxRetries: 3 }); }
-  }
+    const apiUrl = process.env.XBOT_BIT_API_URL || (await getBitBinding(accountId))?.apiUrl || process.env.BITBROWSER_API_URL || 'http://127.0.0.1:54345';
+    return await withBitBrowserActivityContext(apiUrl, accountId, signal, async isolated => {
+      const home = isolated.pages()[0] ?? await isolated.newPage();
+      circuit.attach(home, 'login');
+      await circuit.verifyStartup(async () => {
+        const response = await home.goto(`${site}/home`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+        if (!response?.ok()) throw new Error(`X 首页加载失败（HTTP ${response?.status() ?? '未知'}）`);
+        try { await assertBrowserOwner(home, username); }
+        catch (error) {
+          if (error instanceof XPageLogoTimeout) circuit.recordPageLimit(error.message);
+          throw error;
+        }
+      });
+      circuit.attach(home, 'followers-export');
+      const page = await openXPorter(isolated);
+      return await readOwnXPorterFollowers(page, accountId, username, () => {
+        signal.throwIfAborted();
+        circuit.guard();
+      });
+    }, { cookies, extensions: [extension] });
+  } finally { circuit.close(); }
 }
 
 export function createBrowserFollowerRecovery(source: BrowserContext, accountId: string, signal: AbortSignal, onFollow: (event: FollowEvent) => void) {

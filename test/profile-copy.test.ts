@@ -24,10 +24,17 @@ test('profile copy saves only the display name and avatar', { skip: process.env.
     const page = await browser.newPage();
     const profileAvatar = 'https://pbs.twimg.com/profile_images/123/profile_normal.jpg';
     const avatarWrites: string[] = [];
+    const profileWrites: string[] = [];
     await page.route('https://profile.test/**', async route => {
-      if (new URL(route.request().url()).pathname === '/account/update_profile_image.json') {
+      const pathname = new URL(route.request().url()).pathname;
+      if (pathname === '/account/update_profile_image.json') {
         avatarWrites.push(route.request().postData() ?? '');
         await route.fulfill({ json: { profile_image_url_https: profileAvatar } });
+        return;
+      }
+      if (pathname === '/account/update_profile.json') {
+        profileWrites.push(route.request().postData() ?? '');
+        await route.fulfill({ json: {} });
         return;
       }
       await route.fulfill({ contentType: 'text/html', body: `
@@ -48,15 +55,17 @@ test('profile copy saves only the display name and avatar', { skip: process.env.
           const apply = document.querySelector('#apply');
           avatar.onchange = () => { apply.hidden = false; };
           apply.onclick = () => { apply.hidden = true; };
-          document.querySelector('#save').onclick = () => fetch('/account/update_profile_image.json', {
-            method: 'POST', body: avatar.files[0].name
-          });
+          document.querySelector('#save').onclick = () => {
+            void fetch('/account/update_profile_image.json', { method: 'POST', body: avatar.files[0].name });
+            void fetch('/account/update_profile.json', { method: 'POST', body: document.querySelector('[name=displayName]').value });
+          };
         </script>` });
     });
     await page.route('https://pbs.twimg.com/**', route => route.abort());
     await page.goto('https://profile.test/settings/profile');
     const saved = await saveProfileIdentity(page, 'Target name', { name: 'target.jpg', mimeType: 'image/jpeg', buffer: Buffer.from('avatar') }, () => {});
     assert.deepEqual(avatarWrites, ['target.jpg']);
+    assert.deepEqual(profileWrites, ['Target name']);
     assert.equal(saved.uploadedAvatar, 'https://pbs.twimg.com/profile_images/123/profile.jpg');
     assert.equal(saved.previousAvatar, 'https://pbs.twimg.com/profile_images/123/previous.jpg');
     assert.equal(await page.locator('[name=displayName]').inputValue(), 'Target name');

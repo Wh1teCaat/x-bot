@@ -4,7 +4,7 @@ import { COMMENTCRATE_EXTENSION_ID, XPORTER_EXTENSION_ID } from './extension-pac
 const profile = ['UserByScreenName', 'UserByRestId', 'users/show.json', 'users/lookup.json'];
 const timeline = [...profile, 'UserTweets', 'UserTweetsAndReplies', 'statuses/user_timeline.json'];
 const operations = {
-  login: ['Viewer', 'account/verify_credentials.json', 'account/settings.json'],
+  login: ['Viewer', 'ViewerContext', 'graphql/viewer_context.json', 'account/verify_credentials.json', 'account/settings.json'],
   search: timeline,
   discovery: [...timeline, 'SearchTimeline'],
   qualify: profile,
@@ -12,6 +12,7 @@ const operations = {
   'followers-export': [...profile, 'Followers', 'BlueVerifiedFollowers', 'followers/list.json', 'followers/ids.json'],
   follow: [...profile, 'CreateFriendship', 'friendships/create.json'],
   clone: [...profile, 'Viewer', 'account/update_profile.json', 'account/update_profile_image.json', 'account/update_profile_banner.json', 'media/upload.json'],
+  warmup: [...timeline, 'HomeTimeline', 'HomeLatestTimeline', 'TweetDetail', 'SearchTimeline'],
 };
 export type XPageTask = keyof typeof operations;
 

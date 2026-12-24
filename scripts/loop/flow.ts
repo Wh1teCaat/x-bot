@@ -4,6 +4,7 @@ import { xAccountApiEnabled } from '../../src/runtime-config.ts';
 
 import { stopProcessTree } from '../../src/process-stop.ts';
 import { monitorProcess } from '../../src/runtime-monitor.ts';
+import { resumableExporterLookup } from '../browser/exporter-retry.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { resolve } from 'node:path';
 import { existsSync } from 'node:fs';
@@ -12,7 +13,11 @@ import { FollowerCheckpoints, FOLLOWER_INTERVAL_MS } from '../browser/follower-b
 import { AccountStore } from '../../src/account-store.ts';
 import { MirrorStore } from '../../src/mirror-store.ts';
 import { resolveFlowTarget, verifyRequestedTargetId } from './flow-target.ts';
+import { shouldSetupBlankProfile } from './flow-profile-setup.ts';
 import { discoverFashionTarget, parseFashionQueries } from '../clone_user/fashion-target.ts';
+import { generatePostSearchKeywords, resolveTargetSearchKeywords } from '../clone_user/llm-search-keywords.ts';
+import { startLlmTargetSearch, supportsLlmTargetSearch } from '../clone_user/llm-target-search.ts';
+import { ProfilePersonaStore } from '../clone_user/profile-persona.ts';
 import { planFollowerRecovery, supersedeFollowerAttempts } from './follower-recovery.ts';
 import { followerBatchFailure, nextFollowerBrowserRetry, FOLLOWER_BROWSER_MAX_RETRIES } from './follower-schedule-retry.ts';
 import { LocalFollowClient } from '../follow/api-follow.ts';
@@ -27,7 +32,7 @@ import { sharedBrowserPort, startSharedBrowser } from '../browser/shared-browser
 const raw = process.argv.slice(2);
 const accountId = raw[0];
 if (!/^\d{1,19}$/.test(accountId || '')) {
-  console.error('用法：npm run loop -- <账号数字ID> [--target <博主用户名>] [--clone] [--cookie <文件>] [--language ar] [--evaluate] [--post <帖子链接>] [--resume <任务ID>] [--loop-only] [--confirm-follow] [--check-only]');
+  console.error('用法：npm run loop -- <账号数字ID> [--target <博主用户名>] [--clone] [--setup-profile | --no-setup-profile] [--cookie <文件>] [--language ar] [--evaluate] [--post <帖子链接>] [--resume <任务ID>] [--loop-only] [--confirm-follow] [--check-only]');
   process.exit(1);
 }
 const telemetry = monitorProcess(accountId, 'flow');
@@ -42,6 +47,7 @@ let yes = false;
 let confirmFollow = false;
 let loopOnly = false;
 let copyProfile = false;
+let setupProfile: boolean | undefined;
 let followersOnly = false;
 let resumeId: string | undefined;
 for (let index = 1; index < raw.length; index++) {
@@ -53,6 +59,7 @@ for (let index = 1; index < raw.length; index++) {
   if (key === '--followers-only') { followersOnly = true; continue; }
   if (key === '--clone') { copyProfile = true; continue; }
   if (key === '--loop-only') { loopOnly = true; continue; }
+  if (key === '--setup-profile' || key === '--no-setup-profile') { setupProfile = key === '--setup-profile'; continue; }
   if (key === '--no-mirror') continue; // 兼容旧命令；镜像发帖由独立命令启动。
   if (key === '--mirror-once') {
     console.error('单次镜像回填请运行 npm run mirror -- <目标用户名> <发帖账号数字ID> --backfill-only');
@@ -109,7 +116,7 @@ process.once('SIGTERM', stopOnSignal);
 
 if (checkOnly) {
   console.log(`clone 状态：${account.cloned ? `已完成，目标 @${account.copiedFromUsername}` : '未 clone'}`);
-  const code = await run(['scripts/loop/login-and-run.ts', accountId, '--check-only'], loginEnv);
+  const code = await run(['scripts/loop/bitbrowser-login-and-run.ts', accountId, '--check-only'], loginEnv);
   process.exitCode = code;
   process.exit();
 }
@@ -135,6 +142,8 @@ if (!sharedBrowserPort(accountId)) {
   }).catch(error => { console.error(error.message); });
 }
 
+await setupBlankProfile();
+
 telemetry.stage('选择目标博主');
 let resolvedTarget: string;
 try {
@@ -145,6 +154,13 @@ try {
   console.error(error instanceof Error ? error.message : String(error));
   await stop('failed');
   process.exit(1);
+}
+if (!resumeId && !loopOnly && !followersOnly && !postUrl && existsSync(resolve(dataDir, 'loop.sqlite'))) {
+  const db = new DatabaseSync(resolve(dataDir, 'loop.sqlite'), { readOnly: true });
+  try {
+    resumeId = resumableExporterLookup(db, accountId, resolvedTarget, language, evaluate);
+    if (resumeId) console.log(`恢复上次中断的候选补查，复用已保存的帖子和计数：${resumeId}`);
+  } finally { db.close(); }
 }
 let resumeFollower = false;
 if (resumeId && existsSync(resolve(dataDir, 'loop.sqlite'))) {
@@ -310,6 +326,43 @@ function loopArgs(blogger: string): string[] {
     ...(yes ? ['--yes'] : []), ...(postUrl ? ['--post', postUrl] : []), ...(resumeId ? ['--resume', resumeId] : [])];
 }
 
+async function setupBlankProfile(): Promise<void> {
+  let failure: string | undefined;
+  let exitCode = 1;
+  try {
+    if (!shouldSetupBlankProfile({ setupProfile, checkOnly, loopOnly, copyProfile }, loginEnv, () => {
+      const store = new ProfilePersonaStore();
+      try { return store.hasPersona(accountId); }
+      finally { store.close(); }
+    })) return;
+
+    const missing = ['UNSPLASH_ACCESS_KEY', 'LLM_API_KEY', 'LLM_MODEL', 'LLM_BASE_URL']
+      .filter(name => !loginEnv[name]?.trim());
+    if (missing.length) {
+      failure = `缺少环境变量 ${missing.join('、')}`;
+    } else {
+      exitCode = await run(['scripts/clone_user/setup-profile.ts', accountId], loginEnv, '初始化空白账号头像与英文简介');
+      if (exitCode !== 0) failure = `子进程退出码 ${exitCode}`;
+    }
+  } catch (error) {
+    failure = error instanceof Error ? error.message : String(error);
+  }
+
+  if (stopping) { await stop(); process.exit(0); }
+  if (readAccount()?.invalid) {
+    console.error('X 账号已被封禁，停止启动。');
+    await stop('suspended');
+    process.exit(1);
+  }
+  if (failure === undefined) return;
+  if (setupProfile) {
+    console.error(`空白账号资料初始化失败：${failure}`);
+    await stop('failed');
+    process.exit(exitCode || 1);
+  }
+  console.warn(`跳过空白账号资料初始化：${failure}，继续主流程。`);
+}
+
 async function chooseTarget(childId: number): Promise<string> {
   const store = new AccountStore(dataDir);
   try {
@@ -356,30 +409,78 @@ async function chooseTarget(childId: number): Promise<string> {
       const value = Number(process.env[name]);
       return Number.isInteger(value) && value > 0 ? value : fallback;
     };
-    console.log(`使用${useApi ? ' X API ' : '浏览器'}搜索时尚相关博主。`);
-    const searchOptions = {
-      accountId,
-      origin: client.origin,
-      queries: parseFashionQueries(process.env.FASHION_SEARCH_QUERIES),
+    const llmKeywordsEnabled = !/^(false|0)$/i.test(process.env.LLM_TARGET_KEYWORDS_ENABLED ?? 'true');
+    const seedQueries = parseFashionQueries(process.env.FASHION_SEARCH_QUERIES);
+    const criteria = {
       minReplies: positiveInt('CLONE_TARGET_MIN_REPLIES', 50),
       minFollowers: positiveInt('CLONE_TARGET_MIN_FOLLOWERS', 1000),
-      requiredPosts: Math.min(3, positiveInt('CLONE_TARGET_REQUIRED_POSTS', 1)),
-      maxCandidates: positiveInt('CLONE_TARGET_MAX_CANDIDATES', 0),
-      isAvailable: (candidate: { id: string; username: string }) => loopOnly || !store.cloneTargetTaken(childId, candidate),
-      reserve: (candidate: { id: string; username: string }) => loopOnly || store.reserveCloneTarget(childId, candidate),
+      activeDays: positiveInt('CLONE_TARGET_ACTIVE_DAYS', 14),
+      minRecentPosts: positiveInt('CLONE_TARGET_MIN_RECENT_POSTS', 2),
     };
-    if (useApi) return await discoverFashionTarget(searchOptions);
-    const circuit = new XPageCircuit(xPageScope(accountId));
+    const llmSearchEnabled = /^(true|1)$/i.test(process.env.LLM_TARGET_SEARCH_ENABLED ?? 'true');
+    const llmSearch = llmSearchEnabled && supportsLlmTargetSearch()
+      ? startLlmTargetSearch({ ...criteria, topics: seedQueries })
+      : undefined;
+
     try {
-      circuit.guard();
-      return await withBrowserAccountTask(accountId, (page, owner) => {
-        circuit.attach(page, 'discovery');
-        return discoverBrowserFashionTarget(page, owner, { ...searchOptions, guard: () => circuit.guard() });
-      });
-    } catch (error) {
-      if (error instanceof XPageLogoTimeout) circuit.recordPageLimit(error.message);
-      throw error;
-    } finally { circuit.close(); }
+      console.log(`使用${useApi ? ' X API ' : '浏览器'}搜索相关帖子并筛选近期活跃目标博主。`);
+      const searchOptions = {
+        ...criteria,
+        accountId,
+        origin: client.origin,
+        requiredPosts: Math.min(3, positiveInt('CLONE_TARGET_REQUIRED_POSTS', 1)),
+        maxCandidates: positiveInt('CLONE_TARGET_MAX_CANDIDATES', 0),
+        isAvailable: (candidate: { id: string; username: string }) => loopOnly || !store.cloneTargetTaken(childId, candidate),
+        reserve: (candidate: { id: string; username: string }) => loopOnly || store.reserveCloneTarget(childId, candidate),
+      };
+      if (useApi) {
+        const queries = await resolveTargetSearchKeywords({ seedQueries, enabled: llmKeywordsEnabled });
+        return await discoverFashionTarget({
+          ...searchOptions,
+          queries,
+          llmCandidates: llmSearch && {
+            take: llmSearch.take,
+            lookup: async usernames => (await client.lookupBatch(accountId, usernames, true))
+              .map(user => ({ id: user.id, username: user.username, followers: Number(user.public_metrics?.followers_count ?? 0) })),
+          },
+        });
+      }
+
+      const circuit = new XPageCircuit(xPageScope(accountId));
+      const keywordsPerRound = 4;
+      try {
+        circuit.guard();
+        return await withBrowserAccountTask(accountId, (page, owner) => {
+          circuit.attach(page, 'discovery');
+          return discoverBrowserFashionTarget(page, owner, {
+            ...searchOptions,
+            queries: llmKeywordsEnabled ? seedQueries.slice(0, keywordsPerRound) : seedQueries,
+            takeLlmCandidates: llmSearch?.take,
+            maxKeywordRounds: llmKeywordsEnabled ? 3 : 1,
+            regenerateKeywords: llmKeywordsEnabled
+              ? async (triedQueries) => {
+                  const tried = new Set(triedQueries.map(query => query.toLowerCase()));
+                  const remaining = seedQueries.filter(query => !tried.has(query.toLowerCase()));
+                  try {
+                    const next = await generatePostSearchKeywords({ seedQueries, excludeQueries: triedQueries });
+                    console.log(`LLM 重新生成帖子搜索关键词：${next.map(q => `「${q}」`).join('、')}`);
+                    const added = new Set(next.map(query => query.toLowerCase()));
+                    const unused = remaining.filter(query => !added.has(query.toLowerCase()));
+                    return [...unused.slice(0, 1), ...next, ...unused.slice(1)].slice(0, keywordsPerRound);
+                  } catch (err) {
+                    console.warn(`LLM 重新生成关键词失败，尝试剩余配置词：${err instanceof Error ? err.message : String(err)}`);
+                    return remaining.slice(0, keywordsPerRound);
+                  }
+                }
+              : undefined,
+            guard: () => circuit.guard(),
+          });
+        });
+      } catch (error) {
+        if (error instanceof XPageLogoTimeout) circuit.recordPageLimit(error.message);
+        throw error;
+      } finally { circuit.close(); }
+    } finally { llmSearch?.cancel(); }
   } finally { store.close(); }
 }
 

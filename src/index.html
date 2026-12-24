@@ -285,7 +285,7 @@
     <div class="intro">
       <div>
         <h1>X 账号设置</h1>
-        <p>导入 Cookie 后，即可在控制台用 Playwright 启动账号。</p>
+        <p>导入 Cookie 后，即可在控制台用比特浏览器启动账号。</p>
       </div>
     </div>
 
@@ -316,9 +316,9 @@
           <h3 id="lookup-title">查询账号</h3>
           <p>查询浏览器状态和 Cookie 导入情况，管理 XChat PIN。</p>
           <form id="account-lookup">
-            <label class="field-label" for="username">X 用户名</label>
+            <label class="field-label" for="account-query">UID 或 X 用户名</label>
             <div class="field-row">
-              <input id="username" name="username" placeholder="@username" pattern="@?[A-Za-z0-9_]{1,15}" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" required>
+              <input id="account-query" name="account" placeholder="数字 UID 或 @用户名" pattern="\s*(?:[0-9]{1,19}|@?[A-Za-z0-9_]{1,15})\s*" title="输入数字 UID，或带 @ 的 X 用户名" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" required>
               <button class="primary" type="submit">检查浏览器状态</button>
             </div>
           </form>
@@ -354,6 +354,7 @@
   const $ = (id) => document.getElementById(id);
   const lookupForm = $('account-lookup');
   const lookupButton = lookupForm.querySelector('button');
+  const accountQuery = $('account-query');
   let selectedAccount;
 
   function showPinStatus(hasPin, blocked = false) {
@@ -362,21 +363,28 @@
     $('pin-status').textContent = blocked ? '解锁失败，请检查后重新保存 PIN' : hasPin ? '已保存 PIN' : '未保存 PIN';
   }
 
-  async function lookupAccount(username) {
-    if (lookupButton.disabled) return;
-    lookupButton.disabled = true;
+  function clearAccountResult() {
     selectedAccount = undefined;
     $('account-result').hidden = true;
     $('pin').value = '';
+    $('lookup-status').hidden = true;
+  }
+
+  async function lookupAccount(query) {
+    if (lookupButton.disabled) return;
+    lookupButton.disabled = accountQuery.disabled = true;
+    clearAccountResult();
     $('lookup-status').hidden = false;
     $('lookup-status').textContent = '正在查询…';
     try {
-      const response = await fetch(`/api/accounts/by-username/${encodeURIComponent(username)}/browser-status`, { headers });
+      const path = /^\d{1,19}$/.test(query) ? query : `by-username/${encodeURIComponent(query.replace(/^@/, ''))}`;
+      const response = await fetch(`/api/accounts/${path}/browser-status`, { headers });
       const account = await response.json();
       if (!response.ok) throw new Error(account.error || '查询失败');
-      $('account-identity').textContent = `${account.user.name} (@${account.user.username}) · ID ${account.user.id}`;
+      const { id, username, name } = account.user;
+      $('account-identity').textContent = username ? `${name} (@${username}) · UID ${id}` : `UID ${id} · 未录入用户名`;
       const labels = [
-        account.authorized ? '已授权 X API' : '使用 Playwright',
+        account.authorized ? '已授权 X API' : '使用比特浏览器',
         account.hasCookie ? '已导入 Cookie' : '无 Cookie',
         account.invalid ? '已失效（封禁）' : account.browserReady || account.chromeReady ? '浏览器已就绪' : null,
       ];
@@ -392,7 +400,7 @@
       $('account-result').hidden = false;
       $('lookup-status').hidden = true;
     } catch (error) { $('lookup-status').textContent = error.message; }
-    finally { lookupButton.disabled = false; }
+    finally { lookupButton.disabled = accountQuery.disabled = false; }
   }
 
   async function savePin(pin) {
@@ -413,9 +421,10 @@
     } finally { $('pin-save').disabled = $('pin-remove').disabled = false; }
   }
 
+  accountQuery.addEventListener('input', clearAccountResult);
   lookupForm.addEventListener('submit', event => {
     event.preventDefault();
-    void lookupAccount($('username').value.trim().replace(/^@/, ''));
+    void lookupAccount(accountQuery.value.trim());
   });
   $('pin-form').addEventListener('submit', event => {
     event.preventDefault();
@@ -461,7 +470,7 @@
       if (!response.ok) throw new Error(data.error || '导入失败');
       const lines = data.results.map((item) => `${item.ok ? 'OK' : 'FAIL'} ${item.username || item.accountId || ''}${item.ok ? ` · ${item.cookies} 个 cookie` : ` · ${item.error}`}`);
       showCookieResult(`成功 ${data.imported} 个，失败 ${data.failed} 个\n\n${lines.join('\n')}`, data.failed > 0);
-      if (selectedAccount) await lookupAccount(selectedAccount.username);
+      if (selectedAccount) await lookupAccount(selectedAccount.id);
     } catch (error) {
       showCookieResult(`导入失败：${error.message}`, true);
     } finally {

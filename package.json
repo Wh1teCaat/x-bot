@@ -25,7 +25,9 @@
     "exporter:retry-reset": "node scripts/browser/exporter-retry-reset.ts",
     "x:page-circuit-reset": "node scripts/browser/x-page-circuit-reset.ts",
     "profile:template": "node scripts/browser/make-profile-template.ts",
-    "profile:repair": "node scripts/browser/repair-profile.ts"
+    "profile:repair": "node scripts/browser/repair-profile.ts",
+    "setup:profile": "node scripts/clone_user/setup-profile.ts",
+    "warmup": "node scripts/browser/warmup-agent.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",

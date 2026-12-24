@@ -5,7 +5,9 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { open, readFile, unlink } from 'node:fs/promises';
-import { openBrowserAccountTask } from '../browser/browser-account-task.ts';
+import { assertBrowserOwner, openBrowserAccountTask } from '../browser/browser-account-task.ts';
+import { checkBrowserAccountSuspension, requireActiveAccount } from '../account/account-status.ts';
+import { runHumanWarmup } from '../browser/llm/browser-agent.ts';
 import { XPageCircuit } from '../browser/x-page-circuit.ts';
 import { xPageScope } from '../browser/x-page-scope.ts';
 import { runGuardedBrowserFollowBatch } from './browser-follow.ts';
@@ -40,6 +42,32 @@ async function browserBatch(items: OutboxItem[]) {
   try {
     circuit.guard();
     task = await openBrowserAccountTask(account, 'follow', controller.signal);
+    const warmupProbability = Number(process.env.LLM_BROWSER_WARMUP_PROBABILITY ?? 0);
+    if (Number.isFinite(warmupProbability) && warmupProbability > 0 && Math.random() * 100 < warmupProbability) {
+      telemetry.stage('执行拟人浏览稀释');
+      circuit.attach(task.page, 'warmup');
+      try {
+        await runHumanWarmup({
+          page: task.page,
+          accountId: account,
+          username: task.username,
+          mode: 'readonly',
+          signal: controller.signal,
+          guard: async () => {
+            controller.signal.throwIfAborted();
+            circuit.guard();
+            requireActiveAccount(account);
+            await checkBrowserAccountSuspension(task!.page, account, task!.username);
+            await assertBrowserOwner(task!.page, task!.username);
+          },
+        });
+      } catch (error) {
+        if (controller.signal.aborted || circuit.isBlocked()) throw error;
+        console.warn(`拟人浏览跳过，继续执行关注队列：${error instanceof Error ? error.message : String(error)}`);
+      } finally {
+        circuit.detach();
+      }
+    }
     telemetry.stage('执行浏览器关注');
     await runGuardedBrowserFollowBatch(task.page, account, task.username, items.map(item => item.target_id), circuit, controller.signal);
   } catch (error) {

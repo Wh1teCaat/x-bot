@@ -956,9 +956,12 @@ const server = createServer(async (req, res) => {
     if (req.headers["x-local-request"] !== "1")
       throw new HttpError(403, "Missing local request header");
 
-    if (usernameMatch?.[2] === 'browser-status') {
-      const account = registeredByUsername(usernameMatch[1]);
-      json(res, 200, { ...cookieAccountStatus(account), browserReady: account.chromeReady && !account.invalid });
+    const uidMatch = url.pathname.match(/^\/api\/accounts\/(\d{1,19})\/browser-status$/);
+    if (uidMatch || usernameMatch?.[2] === 'browser-status') {
+      const account = uidMatch ? accountStore.getByUuid(uidMatch[1]) : registeredByUsername(usernameMatch![1]);
+      if (!account?.uuid) throw new HttpError(404, '未找到账号');
+      const status = cookieAccountStatus({ ...account, uuid: account.uuid });
+      json(res, 200, { ...status, browserReady: status.chromeReady });
       return;
     }
 

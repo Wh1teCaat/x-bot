@@ -130,6 +130,9 @@ export async function readXPorterFollowerBatch(
       await message(page, 'RESUME_EXPORT', { extraItems: limit - (status.tweetCount ?? 0) });
       await waitForExport();
     }
+    if (status.error === 'AUTH_ERROR' || status.status === 'AUTH_ERROR') {
+      throw Object.assign(new Error('XPorter 认证失败，请在比特浏览器检查 X 登录及安全验证，粉丝断点已保留'), { code: 'xporter_auth' });
+    }
     const count = status.tweetCount ?? 0;
     if (ownFollowers && (status.userInfo?.id !== account || status.partialReason || status.error ||
         status.status !== 'complete' || !Number.isSafeInteger(count))) {

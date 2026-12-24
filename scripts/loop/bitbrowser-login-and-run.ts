@@ -1,3 +1,4 @@
+import { checkXVerification } from '../browser/x-verification.ts';
 import { getTaskPage } from '../browser/task-pages.ts';
 import '../../src/runtime-config.ts';
 import type { Browser, BrowserContext, Page } from 'playwright';
@@ -10,8 +11,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { monitorProcess } from '../../src/runtime-monitor.ts';
 import { AccountStore } from '../../src/account-store.ts';
 import { BitBrowserClient, bitBrowserHeadless } from '../browser/bitbrowser-client.ts';
-import { getBitBinding, markBitAuthorized, setBitPreferredWindow, type BitBinding } from '../browser/bitbrowser-binding.ts';
+import { ensureBitBinding, markBitAuthorized, setBitPreferredWindow, type BitBinding } from '../browser/bitbrowser-binding.ts';
 import { acquireBrowserSlot, type BrowserSlotRelease } from '../browser/browser-slots.ts';
+import { accountIdFromCookie } from '../browser/cookie-import.ts';
 import { findCookieFile, loadCookieJar } from '../browser/cookies.ts';
 import { downloadExtension } from '../browser/download-extension.ts';
 import { COMMENTCRATE_EXTENSION_ID, XPORTER_EXTENSION_ID } from '../browser/extension-packages.ts';
@@ -20,7 +22,7 @@ import { openXPorter, readXPorterFollowerBatch } from '../browser/xporter.ts';
 import { CommentCratePermissionRequired, ensureCommentCratePermission } from '../browser/commentcrate-permission.ts';
 import { FollowerCheckpoints } from '../browser/follower-batch.ts';
 import { XPageCircuit } from '../browser/x-page-circuit.ts';
-import { isXLogoOnly, XPageLogoTimeout } from '../browser/x-page-logo.ts';
+import { gotoXPage, isXLogoOnly, XPageLogoTimeout } from '../browser/x-page-logo.ts';
 import { xPageScope } from '../browser/x-page-scope.ts';
 import { acquireExporterLock } from '../browser/exporter-lock.ts';
 import { connectBitBrowserCDP, connectTestingBrowser } from '../browser/browser-connection.ts';
@@ -42,6 +44,7 @@ import { sharedBitBrowserPort, type SharedBrowserReady } from '../browser/shared
 const args = process.argv.slice(2), accountId = args[0];
 if (!/^\d{1,19}$/.test(accountId || '')) throw new Error('账号 ID 无效');
 const serve = args[1] === '--shared-window';
+const activityOnly = serve && args.includes('--activity-only');
 const sharedPort = sharedBitBrowserPort(accountId);
 if (serve && (sharedPort || !process.send || !process.connected)) throw new Error('共享窗口需要由账号主进程启动');
 const followOnly = args[1] === '--outbox-follow';
@@ -85,10 +88,12 @@ try {
   let preferred: BitBinding | undefined;
   let port: number;
   const headless = bitBrowserHeadless();
-  const checkCommentCrate = !followOnly && (serve || checkOnly || !forwarded.includes('--followers-only'));
+  const checkCommentCrate = !activityOnly && !followOnly && (serve || checkOnly || !forwarded.includes('--followers-only'));
   const account = sharedPort ? requireActiveAccount(accountId) : await checkBrowserAccount(accountId);
-  const { username } = account;
-  if (!account.authenticated || !/^[A-Za-z0-9_]{1,15}$/.test(username)) throw new Error('未找到已授权账号');
+  let username = account.username;
+  if (username && !/^[A-Za-z0-9_]{1,15}$/.test(username)) throw new Error('X 用户名无效');
+  if (sharedPort && !username) throw new Error('共享比特窗口尚未确认登录账号');
+  const accountLabel = username ? `@${username}` : accountId;
   pageCircuit = new XPageCircuit(xPageScope(accountId));
   if (sharedPort) {
     const lane = followOnly ? 'follow' : 'task';
@@ -101,6 +106,12 @@ try {
     context = browser.contexts()[0];
     if (!context) throw new Error('比特窗口没有浏览器上下文');
   } else {
+    pageCircuit.checkStartup();
+    const cookiePath = await findCookieFile(accountId);
+    if (!cookiePath) throw new Error('账号缺少 Cookie 文件');
+    const jar = await loadCookieJar(cookiePath);
+    const cookieIds = jar.cookies.map(cookie => accountIdFromCookie([cookie])).filter(Boolean);
+    if (cookieIds.some(id => id !== accountId) || (!username && !cookieIds.length)) throw new Error('Cookie 中的 twid 无法匹配账号 ID');
     slot = await acquireBrowserSlot(accountId, {
       exclusiveAccount: true,
       cancelled: () => stopping,
@@ -110,10 +121,9 @@ try {
         console.log(`${message}。`);
       },
     });
+    pageCircuit.checkStartup();
     telemetry.stage('检查登录与比特浏览器');
-    preferred = await getBitBinding(accountId);
-    if (!preferred) throw new Error('账号未绑定比特浏览器');
-    if (preferred.migrationPending) throw new Error('账号历史迁移尚未完成，请从控制台重新启动以继续迁移');
+    preferred = await ensureBitBinding(accountId, resolve('.data'), cookiePath);
     binding = preferred;
     client = new BitBrowserClient(binding.apiUrl);
     pageCircuit.checkStartup();
@@ -125,14 +135,14 @@ try {
     binding = { ...preferred, windowId: windowLease.windowId };
     if (binding.windowId !== preferred.windowId) console.log('原比特窗口不空闲，已分配其他空闲窗口。');
     if (await client.isOpen(binding.windowId)) throw new Error('绑定的比特窗口正在使用，请先关闭');
-    const crate = followOnly ? undefined : await downloadExtension(COMMENTCRATE_EXTENSION_ID);
+    const crate = followOnly || activityOnly ? undefined : await downloadExtension(COMMENTCRATE_EXTENSION_ID);
     const exporter = await downloadExtension(EXPORTER24_EXTENSION_ID);
     const extensions = crate ? [crate, exporter, await downloadExtension(XPORTER_EXTENSION_ID)] : [exporter];
     const bitClient = client, windowId = binding.windowId;
     const openWindow = async (hide: boolean) => {
       controller.signal.throwIfAborted();
       requireActiveAccount(accountId);
-      console.log(`正在打开 @${username} 的比特浏览器${hide ? '（无界面）' : ''}。`);
+      console.log(`正在打开 ${accountLabel} 的比特浏览器${hide ? '（无界面）' : ''}。`);
       let openedWindow: Awaited<ReturnType<BitBrowserClient['open']>>;
       try {
         openedWindow = await bitClient.open(windowId, extensions, { headless: hide });
@@ -153,9 +163,6 @@ try {
       return { context: windowContext, port: Number(new URL(openedWindow.ws).port) };
     };
     ({ context, port } = await openWindow(headless));
-    const cookiePath = await findCookieFile(accountId);
-    if (!cookiePath) throw new Error('账号缺少 Cookie 文件');
-    const jar = await loadCookieJar(cookiePath);
     const switched = await prepareBitWindowAccount(context, binding.windowId, accountId, jar.cookies.find(cookie => cookie.name === 'auth_token')?.value);
     windowReady = true;
     if (binding.needsAuthorization && !switched) {
@@ -182,7 +189,7 @@ try {
         try {
           controller.signal.throwIfAborted();
           await pageAction(() => helper.goto(`chrome-extension://${COMMENTCRATE_EXTENSION_ID}/popup/popup.html`, { timeout: 15000 }), helper);
-          await ensureCommentCratePermission(helper, { headless: hide, label: `@${username}` });
+          await ensureCommentCratePermission(helper, { headless: hide, label: accountLabel });
           controller.signal.throwIfAborted();
         } finally {
           controller.signal.removeEventListener('abort', cancel);
@@ -203,7 +210,7 @@ try {
       catch (error) {
         if (!(error instanceof CommentCratePermissionRequired)) throw error;
         telemetry.stage('等待 CommentCrate 授权', 'waiting');
-        console.log(`@${username} 的 CommentCrate 需要授权，正在显示同一比特窗口。`);
+        console.log(`${accountLabel} 的 CommentCrate 需要授权，正在显示同一比特窗口。`);
         await checkPermission(await reopenWindow(false), false);
         telemetry.stage('授权完成，恢复无界面浏览器');
         await checkPermission(await reopenWindow(true), true);
@@ -220,8 +227,9 @@ try {
   telemetry.stage('验证 X 浏览器登录');
   let probed = false;
   await pageCircuit.verifyStartup(async () => {
-    const response = await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30000 });
+    const response = await gotoXPage(page, 'https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30000 });
     await checkBrowserAccountSuspension(page, accountId, username);
+    checkXVerification(page.url());
     if (!response?.ok()) throw new Error(`X 首页未正常返回（${response ? `HTTP ${response.status()}` : '没有响应'}）`);
     const href = await readBrowserAccountPath(page);
     await checkBrowserAccountSuspension(page, accountId, username);
@@ -231,18 +239,18 @@ try {
     }
     const pathname = new URL(page.url()).pathname;
     if (/^\/(?:i\/flow\/)?login(?:\/|$)/.test(pathname)) {
-      throw new Error(`比特窗口被 X 跳转到登录页，请重新导入已登录 @${username} 的 Cookie`);
+      throw new Error(`比特窗口被 X 跳转到登录页，请重新导入 ${accountLabel} 的已登录 Cookie`);
     }
-    if (/^\/(?:account\/access|i\/flow\/verify)(?:\/|$)/.test(pathname)) {
-      throw new Error('X 要求在比特窗口完成账号验证');
-    }
+    checkXVerification(page.url());
     if (!href && await isXLogoOnly(page)) {
       const error = new XPageLogoTimeout();
       pageCircuit!.recordPageLimit(error.message);
       throw error;
     }
-    if (!href) throw new Error(`X 首页返回 HTTP ${response.status()}，但无法从侧栏确认 @${username} 的登录身份`);
-    if (href.toLowerCase() !== `/${username.toLowerCase()}`) throw new Error(`比特窗口的登录账号与 @${username} 不匹配`);
+    if (!href) throw new Error(`X 首页返回 HTTP ${response.status()}，但无法从侧栏确认 ${accountLabel} 的登录身份`);
+    if (username && href.toLowerCase() !== `/${username.toLowerCase()}`) throw new Error(`比特窗口的登录账号与 @${username} 不匹配`);
+    if (!username && accountIdFromCookie(await page.context().cookies('https://x.com')) !== accountId) throw new Error('无法从比特窗口确认当前账号的数字 ID');
+    username ||= href.slice(1);
   }, () => {
     probed = true;
     console.log('本地 X 页面熔断冷却已到期，执行一次只读登录检查。');
@@ -250,6 +258,12 @@ try {
   if (probed) console.log('X 页面恢复检查通过，已解除本地熔断。');
   pageCircuit.guard();
   pageCircuit.detach();
+  const store = new AccountStore('.data');
+  try {
+    store.setBrowserUsername(accountId, username);
+    if (requireActiveAccount(accountId).username.toLowerCase() !== username.toLowerCase()) throw new Error('本地账号身份已更新，请重启任务');
+    if (!activityOnly && !checkOnly && !followOnly) store.setBrowserReady(accountId, true);
+  } finally { store.close(); }
   if (followOnly) {
     telemetry.stage('执行浏览器关注');
     await runGuardedBrowserFollowBatch(page, accountId, username, followTargets, pageCircuit, controller.signal);
@@ -287,6 +301,8 @@ try {
     try { checkpoint = blogger ? new FollowerCheckpoints(historyDb).get(accountId, blogger) : null; } finally { historyDb.close(); }
     const extension = await openXPorter(context);
     await extension.close();
+    const store = new AccountStore('.data');
+    try { store.setBrowserReady(accountId, true); } finally { store.close(); }
     console.log(`比特浏览器检查通过：@${username}、CommentCrate 和 XPorter。`);
     if (probeCollection) {
       if (!blogger || !checkpoint) throw new Error('缺少目标博主，无法执行采集测试');

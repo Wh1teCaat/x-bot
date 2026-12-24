@@ -126,7 +126,7 @@ test('aborting a throttled DM does not submit it or mark its result uncertain', 
   } finally { outbox.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test('production browser outbox sends through its bound chat and isolates the account', { skip: process.env.XBOT_BROWSER_TEST !== '1', timeout: 15_000 }, async () => {
+test('production browser outbox sends through a shadow DOM composer and isolates the account', { skip: process.env.XBOT_BROWSER_TEST !== '1', timeout: 15_000 }, async () => {
   const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   const browser = await chromium.launch({ headless: true, executablePath });
   const root = mkdtempSync(join(tmpdir(), 'dm-production-outbox-'));
@@ -136,10 +136,12 @@ test('production browser outbox sends through its bound chat and isolates the ac
     const context = await browser.newContext();
     await context.route('https://x.com/**', route => route.fulfill({ contentType: 'text/html', body: `
       <a data-testid="AppTabBar_Profile_Link" href="/owner">Owner</a>
-      <div data-testid="dm-composer-container"><textarea data-testid="dm-composer-textarea"></textarea><button>Send message</button></div>
+      <div id="chat"></div>
       <section id="messages"></section><script>
-        document.querySelector('button').onclick=()=>{
-          const editor=document.querySelector('textarea');
+        const chat = document.querySelector('#chat').attachShadow({mode: 'open'});
+        chat.innerHTML = '<div data-testid="dm-composer-container"><textarea data-testid="dm-composer-textarea"></textarea><button>Send message</button></div>';
+        chat.querySelector('button').onclick=()=>{
+          const editor=chat.querySelector('textarea');
           const row=document.createElement('div');row.dataset.dmMessageRow='';row.dataset.testid='message-out';row.dataset.sendStatus='sent';
           const content=document.createElement('div');content.dataset.testid='message-text-out';content.textContent=editor.value;
           editor.value='';row.append(content);document.querySelector('#messages').append(row);
@@ -292,6 +294,49 @@ test('reads a message through a direct conversation fallback when its list link 
   } finally { controller.abort(); await browser.close(); }
 });
 
+test('distinguishes X Chat passcode rejection from a recovery page where no PIN entry was possible', { skip: process.env.XBOT_BROWSER_TEST !== '1', timeout: 12_000 }, async t => {
+  const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+  const browser = await chromium.launch({ headless: true, executablePath });
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    const page = await browser.newPage();
+    await page.route('https://x.com/**', route => route.fulfill({ contentType: 'text/html', body: `
+      <main data-testid="xchatEmbedRoute"></main>
+      <div id="pin-screen"></div>
+      <template id="pin-form">
+        <h1 data-testid="pin-title">Enter Passcode</h1>
+        <div data-testid="pin-code-input-container">
+          <input type="text" inputmode="numeric" aria-label="Digit 1 of 4">
+        </div>
+        <p id="error" role="alert"></p>
+      </template>
+      <script>
+        const recovery = document.querySelector('#pin-screen').attachShadow({mode: 'open'});
+        recovery.append(document.querySelector('#pin-form').content.cloneNode(true));
+        recovery.querySelector('input').oninput = () => recovery.querySelector('#error').textContent = 'Passcode is incorrect';
+      </script>` }));
+    await page.goto('https://x.com/i/chat/pin/recovery?from=%2Fi%2Fchat');
+    const failIfSending = () => assert.fail('PIN recovery must finish before sending');
+    let entries = 0;
+    const send = (getPin: () => string | null) => sendBrowserDm(page, page, '1', 'owner', '2', 'hello', signal,
+      getPin, failIfSending, undefined, () => { entries++; });
+    await assert.rejects(send(() => '2468'), /XChat 拒绝了已保存的 PIN/);
+    assert.equal(entries, 1);
+
+    await page.reload();
+    await page.getByTestId('pin-code-input-container').evaluate(element => element.remove());
+    const realNow = Date.now.bind(Date);
+    let clockOffset = 0;
+    t.mock.method(Date, 'now', () => realNow() + clockOffset);
+    await assert.rejects(send(() => { clockOffset = 46_000; return '2468'; }), /未识别到可用的 PIN 输入框/);
+    assert.equal(entries, 1);
+
+    clockOffset = 0;
+    await assert.rejects(send(() => { clockOffset = 46_000; return null; }), /没有可用的已保存 PIN/);
+    assert.equal(entries, 1);
+  } finally { await browser.close(); }
+});
+
 test('runs follow welcome and WS reply through the chat composer while the main and notification tabs stay bound', { skip: process.env.XBOT_BROWSER_TEST !== '1', timeout: 20_000 }, async () => {
   const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   const browser = await chromium.launch({ headless: true, executablePath });
@@ -301,7 +346,7 @@ test('runs follow welcome and WS reply through the chat composer while the main 
   const ready = Promise.withResolvers<{ main: Page; chat: Page; notifications: Page }>();
   const welcomed = Promise.withResolvers<void>();
   const ended = new Promise<never>((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error('Fixture timed out')), { once: true }));
-  const output = ['hello, thanks for following and please reach us on WhatsApp at +852 5712 7467.', '收到 👩‍💻, thanks for your reply!'];
+  const output = ['hello, thanks for following and nice to connect with you!', '收到 👩‍💻, thanks for your reply!'];
   const prompts: string[] = [], sent: string[] = [], navigations: string[] = [];
     let testRun: Promise<boolean> | undefined;
   try {
@@ -320,15 +365,33 @@ test('runs follow welcome and WS reply through the chat composer while the main 
         await route.fulfill({ contentType: 'text/html', body: `
           <a href="/owner" data-testid="AppTabBar_Profile_Link">Owner</a>
           <a id="peer" href="/i/chat/1-2">Peer</a><div id="messages"></div>
+          <div data-testid="xchatEmbedRoute" hidden>
+            <h1>Enter Passcode</h1>
+            <div data-testid="pin-code-input-container" role="group" aria-label="Passcode">
+              <div aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+              <input type="text" inputmode="numeric" aria-label="Digit 1 of 4">
+            </div>
+            <button type="button">Forgot passcode</button>
+            <a href="#reset">Create a new passcode</a>
+          </div>
           <div data-testid="dm-composer-container" hidden><textarea data-testid="dm-composer-textarea" aria-label="Message"></textarea><button>Send message</button></div>
           <script>
             const composer = document.querySelector('[data-testid="dm-composer-container"]');
+            const recovery = document.querySelector('[data-testid="xchatEmbedRoute"]');
+            const passcode = recovery.querySelector('input');
             const editor = document.querySelector('textarea');
+            const openConversation = () => { history.pushState({}, '', '/i/chat/1-2'); composer.hidden = false; };
             let index = 0;
             document.querySelector('#peer').onclick = event => {
-              event.preventDefault(); history.pushState({}, '', '/i/chat/1-2'); composer.hidden = false;
+              event.preventDefault(); history.pushState({}, '', '/i/chat/pin/recovery?from=%2Fi%2Fchat');
+              recovery.hidden = false;
             };
-            document.querySelector('button').onclick = () => {
+            passcode.oninput = () => {
+              if (passcode.value !== '2468') return;
+              recovery.hidden = true;
+              openConversation();
+            };
+            composer.querySelector('button').onclick = () => {
               const value = editor.value;
               editor.value = '';
               const row = document.createElement('div'), message = document.createElement('div');
@@ -341,7 +404,7 @@ test('runs follow welcome and WS reply through the chat composer while the main 
       }
     });
     testRun = runBrowserDmTest(context, { accountId: '1', username: 'owner', peer: '2', root, signal,
-      getPin: () => null, isFollowing: () => true, wait: async () => {}, onPages: ready.resolve,
+      getPin: () => '2468', isFollowing: () => true, wait: async () => {}, onPages: ready.resolve,
       onStage: stage => { if (stage.includes('欢迎私信已发送')) welcomed.resolve(); },
       llm: { chat: { completions: { create: async request => {
         prompts.push(request.messages.at(-1).content);

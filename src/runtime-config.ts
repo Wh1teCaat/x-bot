@@ -32,6 +32,10 @@ export const configSchema: Record<string, { default: string | number | boolean; 
     "default": false,
     "label": "授权后自动启动旧版后台会话"
   },
+  "AUTO_SETUP_BLANK_PROFILE": {
+    "default": false,
+    "label": "启动主流程前自动初始化空白账号头像和英文简介"
+  },
   "MIRROR_INTERVAL_MS": {
     "default": 60000,
     "label": "镜像轮询间隔（毫秒）",
@@ -155,6 +159,48 @@ export const configSchema: Record<string, { default: string | number | boolean; 
     "label": "粉丝导出超时（毫秒）",
     "min": 30000,
     "max": 86400000
+  },
+  "LLM_BROWSER_SELF_HEAL": {
+    "default": false,
+    "label": "启用 Playwright LLM 异常自愈与弹窗处理"
+  },
+  "LLM_BROWSER_WARMUP_PROBABILITY": {
+    "default": 0,
+    "label": "关注批次前触发拟人浏览的概率（百分比）",
+    "min": 0,
+    "max": 100
+  },
+  "LLM_BROWSER_WARMUP_MAX_STEPS": {
+    "default": 8,
+    "label": "单次拟人浏览最大步数",
+    "min": 1,
+    "max": 30
+  },
+  "LLM_BROWSER_WARMUP_MAX_MS": {
+    "default": 90000,
+    "label": "单次拟人浏览最长耗时（毫秒）",
+    "min": 10000,
+    "max": 600000
+  },
+  "LLM_TARGET_KEYWORDS_ENABLED": {
+    "default": true,
+    "label": "使用 LLM 生成目标博主帖子搜索关键词"
+  },
+  "LLM_TARGET_SEARCH_ENABLED": {
+    "default": true,
+    "label": "并行使用 DeepSeek 联网搜索并核验目标博主"
+  },
+  "CLONE_TARGET_ACTIVE_DAYS": {
+    "default": 14,
+    "label": "目标博主近期活跃时间窗口（天）",
+    "min": 1,
+    "max": 365
+  },
+  "CLONE_TARGET_MIN_RECENT_POSTS": {
+    "default": 2,
+    "label": "目标博主活跃窗口内最少高回复原帖数",
+    "min": 1,
+    "max": 20
   }
 };
 export const configPath = process.env.NODE_ENV === 'test' && process.env.X_TEST_DATA_DIR ? resolve(process.env.X_TEST_DATA_DIR, 'config.toml') : resolve('config.toml');

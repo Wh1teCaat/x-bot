@@ -109,6 +109,35 @@ test('a fresh 429 during the startup check keeps the circuit open even if the ho
   }
 });
 
+test('startup reports a viewer rate limit before a generic login verification error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'x-page-startup-'));
+  const circuit = new XPageCircuit('x:101', join(dir, 'loop.sqlite'));
+  try {
+    const { context, page, response } = taskWindow();
+    circuit.attach(page, 'login');
+    await assert.rejects(circuit.verifyStartup(async () => {
+      context.emit('response', response('/home', 200, '', true));
+      context.emit('response', response('https://api.x.com/1.1/graphql/viewer_context.json'));
+      throw new Error('无法确认 X 登录');
+    }), /正在冷却.*HTTP 429/);
+    await assert.rejects(circuit.verifyStartup(async () => assert.fail('retried during cooldown')), /正在冷却/);
+  } finally { circuit.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('startup reports a forbidden homepage without opening a rate-limit circuit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'x-page-startup-'));
+  const circuit = new XPageCircuit('x:101', join(dir, 'loop.sqlite'));
+  try {
+    const { context, page, response } = taskWindow();
+    circuit.attach(page, 'login');
+    await assert.rejects(circuit.verifyStartup(async () => {
+      context.emit('response', response('/home', 403, '', true));
+      throw new Error('page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE');
+    }), /X 拒绝了首页请求（HTTP 403）/);
+    assert.equal(circuit.isBlocked(), false);
+  } finally { circuit.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('manual page circuit reset honors the cooldown and keeps stopped jobs resumable', () => {
   const dir = mkdtempSync(join(tmpdir(), 'x-page-circuit-'));
   mkdirSync(join(dir, '.data'));

@@ -6,19 +6,14 @@
 
 ## 导入账号与启动
 
-1. 首次运行先安装 Playwright Chromium。
-
-   ```sh
-   PLAYWRIGHT_BROWSERS_PATH=.data/playwright-browsers npx playwright install --no-shell chromium
-   ```
-
-2. 运行 `npm start`，打开本机「账号设置」页并导入每个账号的 X Cookie。完整 Cookie 导出中的 `twid` 提供账号数字 ID，首次登录时 Playwright 读取 X 用户名。
-3. 在控制台启动账号，或运行 `npm run loop -- <账号数字ID>`。默认使用 Playwright Chromium。每个账号使用独立的浏览器资料和采集、关注、通知及 XChat 标签页。**任务可能实际发送关注请求。**
+1. 登录比特浏览器客户端并开启本地 API。默认地址为 `http://127.0.0.1:54345`，可用 `BITBROWSER_API_URL` 指定其他本机端口。
+2. 运行 `npm start`，打开本机「账号设置」页并导入每个账号的 X Cookie。完整 Cookie 导出中的 `twid` 提供账号数字 ID，首次登录校验通过后回填 X 用户名。
+3. 在控制台启动账号，或运行 `npm run loop -- <账号数字ID>`。程序按需准备比特浏览器工作池，采集、关注、通知及 XChat 使用同一账号窗口的独立标签页。**任务可能实际发送关注请求。**
 4. 可选使用 X API 时，在 `.env` 配置 `X_CLIENT_ID`、`X_CLIENT_SECRET` 和 OAuth 回调地址，重启服务后对相应账号完成 OAuth 授权，并在运行设置启用 `X_API_ENABLED`。回调地址默认是 `http://127.0.0.1:3000/oauth/callback`，须与 X 开发者后台一致。
 
-浏览器资料保存在 `.data/playwright-profiles/<账号ID>/`，其中包括 CommentCrate 的站点权限和 XPorter 的任务记录。切换到 Playwright 后，如果新资料中没有先前的 XPorter 任务，下一批会从列表开头读取，并使用已有关注队列去重。
+比特浏览器窗口分配记录在 `.data/bitbrowser-bindings.json`。如果新窗口没有先前的 XPorter 任务，下一批会从列表开头读取，并使用已有关注队列去重。
 
-Playwright 从 Chrome 官方更新服务下载扩展包，验证包签名和扩展 ID 后加载。首次使用时，按 CommentCrate 页面提示点击「授权访问 X」，然后在浏览器提示中选择允许。使用 `X_HEADLESS=1` 时，首次授权会临时显示浏览器。
+程序从 Chrome 官方更新服务下载扩展包，验证包签名和扩展 ID 后加载到比特浏览器。首次使用时，按 CommentCrate 页面提示点击「授权访问 X」，然后在浏览器提示中选择允许。使用 `X_HEADLESS=1` 时，首次授权会临时显示浏览器。
 
 旧版 `profile:template` 和 `profile:repair` 命令仅用于旧 Chrome 资料，不会修改新的 Chromium 资料。
 

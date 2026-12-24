@@ -1,7 +1,7 @@
 /** 验证回关欢迎私信生成与本地发送客户端的行为与边界。 */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ensureHello, generateDmReply, LocalDmClient, createReplyDispatcher, dmApiUnavailable } from '../scripts/follow/dm-reply.ts';
+import { ensureHello, generateCustomerReply, generateDmReply, LocalDmClient, createReplyDispatcher, dmApiUnavailable } from '../scripts/follow/dm-reply.ts';
 
 function client(content: string, finishReason = 'stop') {
   return { chat: { completions: { create: async () => ({ choices: [{ finish_reason: finishReason, message: { content } }] }) } } };
@@ -14,32 +14,31 @@ test('ensureHello keeps an existing hello first word and prepends it otherwise',
   assert.equal(ensureHello('  hello   '), 'hello');
 });
 
-test('generateDmReply starts with hello and rejects incomplete responses', async () => {
-  const guidance = 'thanks for following and feel free to reach us on WhatsApp at +852 5712 7467.';
-  assert.equal(await generateDmReply(client(guidance), { username: 'alice' }), `hello ${guidance}`);
+test('generateDmReply starts with hello, avoids WhatsApp in welcome, and rejects incomplete responses', async () => {
+  const greeting = 'thanks for following and nice to meet you!';
+  assert.equal(await generateDmReply(client(greeting), { username: 'alice' }), `hello ${greeting}`);
+  assert.equal(await generateDmReply(client('hello, add WhatsApp +852 5712 7467'), { username: 'alice' }), 'hello, thanks for following and nice to connect with you!');
+  assert.doesNotMatch(await generateDmReply(null, { username: 'alice' }), /WhatsApp|5712\s*7467/i);
   await assert.rejects(generateDmReply(client('   '), { username: 'alice' }), /未返回完整私信/);
   await assert.rejects(generateDmReply(client('hello', 'length'), { username: 'alice' }), /未返回完整私信/);
 });
 
-test('welcome requires WhatsApp and the target number in the same sentence', async () => {
+test('generateCustomerReply passes round info and ensures WhatsApp guidance on the final round', async () => {
   const requests: any[] = [];
-  const drafts = [
-    'hello, thanks for following.',
-    'hello, thanks for following and reach us on WhatsApp at +852 5712 74670.',
-    'Hello, thanks for following! Please contact us on WhatsApp at +852 5712 7467.',
-    'hello, thanks for following and please contact us on WhatsApp at +852 5712 7467.',
-  ];
   const llm = { chat: { completions: { create: async (input: any) => {
     requests.push(input);
-    const content = drafts[requests.length - 1];
-    return { choices: [{ finish_reason: 'stop', message: { content } }] };
+    return { choices: [{ finish_reason: 'stop', message: { content: 'Sure, happy to help!' } }] };
   } } } };
-  assert.equal(await generateDmReply(llm, { username: 'alice' }), drafts[3]);
-  assert.equal(requests.length, 4);
-  assert.match(requests[0].messages[0].content, /\+852 5712 7467/);
-  assert.deepEqual(JSON.parse(requests[0].messages[1].content), { stage: '回关后的第一条私信', username: 'alice' });
-  assert.deepEqual(requests[1].messages.at(-2), { role: 'assistant', content: drafts[0] });
-  assert.match(await generateDmReply(null, { username: 'alice' }), /WhatsApp.*\+852 5712 7467/);
+  const messages = [{ role: 'assistant', text: 'hello, thanks for following!' }, { role: 'user', text: 'Hi!' }];
+  const r1 = await generateCustomerReply(llm, messages, { round: 1, maxRounds: 3, hasIntroducedWhatsApp: false });
+  assert.equal(r1, 'Sure, happy to help!');
+  assert.deepEqual(JSON.parse(requests[0].messages[1].content), {
+    stage: '收到对方消息后的回复', messages, round: 1, maxRounds: 3, hasIntroducedWhatsApp: false,
+  });
+  const r3 = await generateCustomerReply(llm, messages, { round: 3, maxRounds: 3, hasIntroducedWhatsApp: false });
+  assert.match(r3, /^Sure, happy to help!.*WhatsApp.*\+852 5712 7467/);
+  const r3AlreadyIntroduced = await generateCustomerReply(llm, messages, { round: 3, maxRounds: 3, hasIntroducedWhatsApp: true });
+  assert.equal(r3AlreadyIntroduced, 'Sure, happy to help!');
 });
 
 test('LocalDmClient sends a DM through the local service and validates ids', async () => {

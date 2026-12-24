@@ -29,3 +29,23 @@ export async function waitForXPageContent(page: Page, locator: Locator, timeout:
     throw error;
   }
 }
+
+const TRANSIENT_GOTO_ERROR = /ERR_CONNECTION_CLOSED|ERR_CONNECTION_RESET|ERR_TIMED_OUT|ERR_HTTP2_PROTOCOL_ERROR|ERR_HTTP_RESPONSE_CODE_FAILURE/;
+
+/** 打开 X 页面时对代理链路的瞬时断连做有限次重试，避免单次抖动中断任务。 */
+export async function gotoXPage(
+  page: Page,
+  url: string,
+  options: Parameters<Page['goto']>[1] = { waitUntil: 'domcontentloaded', timeout: 30_000 },
+  maxAttempts = 3,
+) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await page.goto(url, options);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (attempt >= maxAttempts || !TRANSIENT_GOTO_ERROR.test(message)) throw error;
+      await page.waitForTimeout(1500);
+    }
+  }
+}

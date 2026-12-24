@@ -15,9 +15,10 @@ export function sharedBitBrowserPort(accountId: string, env = process.env): numb
 }
 
 /** 由账号主进程持有窗口。其他任务只连接就绪后公布的本机端口。 */
-export function startSharedBitBrowser(accountId: string, env: NodeJS.ProcessEnv) {
+export function startSharedBitBrowser(accountId: string, env: NodeJS.ProcessEnv, activityOnly = false) {
   const script = fileURLToPath(new URL('../loop/bitbrowser-login-and-run.ts', import.meta.url));
-  const child = spawn(process.execPath, [script, accountId, '--shared-window'], { env, detached: true, stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });
+  const args = [script, accountId, '--shared-window', ...(activityOnly ? ['--activity-only'] : [])];
+  const child = spawn(process.execPath, args, { env, detached: true, stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
   const closed = new Promise<void>(resolve => { child.once('exit', () => resolve()); child.once('error', () => resolve()); });
   const ready = new Promise<NodeJS.ProcessEnv>((resolve, reject) => {
     child.once('error', reject);
@@ -35,12 +36,15 @@ export function startSharedBitBrowser(accountId: string, env: NodeJS.ProcessEnv)
       } catch (error) { reject(error); }
     });
   });
+  let closing: Promise<void> | undefined;
   return {
     pid: child.pid, ready, closed,
-    async close() {
-      if (child.connected) child.disconnect();
-      const timeout = setTimeout(() => child.kill('SIGKILL'), 45_000);
-      try { await closed; } finally { clearTimeout(timeout); }
+    close() {
+      return closing ??= (async () => {
+        if (child.connected) child.disconnect();
+        const timeout = setTimeout(() => child.kill('SIGKILL'), 45_000);
+        try { await closed; } finally { clearTimeout(timeout); }
+      })();
     },
   };
 }

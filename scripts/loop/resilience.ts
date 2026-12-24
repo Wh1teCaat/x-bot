@@ -9,6 +9,9 @@ export function classifyFailure(error, stage) {
   const status = error?.status ?? error?.statusCode;
   if (error?.code === 'x_page_logo_timeout') return { kind: 'page_logo', reason: msg, retryable: false };
   if (error?.source === 'x_api' && status === 429) return { kind: 'manual', reason: 'X API 用户查询冷却，恢复后可继续筛选', retryable: false };
+  if (error?.code === 'xporter_auth') return { kind: 'manual', reason: 'XPorter 认证失败，请检查比特窗口登录及安全验证', retryable: false };
+  if (error?.code === 'x_verification') return { kind: 'manual', reason: '请在比特浏览器完成 X 安全验证后恢复', retryable: false };
+  if (error?.source === 'exporter' && error.retryable) return { kind: 'exporter', reason: '扩展查询等待重试', retryable: false };
   if (error?.source === 'exporter') return { kind: 'exporter', reason: '扩展任务需要检查', retryable: false };
   if (status === 429 || /rate.?limit|rate limited|限流|速率受限/i.test(msg)) return { kind: 'rate_limit', reason: '服务速率受限', retryable: false };
   if (stage === 'follow' || stage === 'export' || stage === 'followers-export') return { kind: 'manual', reason: '外部操作状态需核实', retryable: false };

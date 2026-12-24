@@ -63,7 +63,8 @@ export async function connectTestingBrowser({ timeout = 60000, port: requestedPo
   let browser: Browser;
   try {
     // A browser launched with --remote-debugging-port uses a per-session WebSocket ID.
-    browser = await connect(`http://127.0.0.1:${port}`, Math.min(timeout, 5000));
+    // BitBrowser has no fallback endpoint below, so avoid truncating its CDP handshake to 5s under multi-account load.
+    browser = await connect(`http://127.0.0.1:${port}`, bit ? Math.min(timeout, 30000) : Math.min(timeout, 5000));
   } catch (error) {
     // BitBrowser publishes the window-specific URL through /json/version.
     // Its fixed /devtools/browser path returns 404 and would hide the actual failure.

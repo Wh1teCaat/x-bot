@@ -48,6 +48,29 @@ test('reads a signed-in handle from the sidebar when the profile link is absent'
       <button data-testid="SideNav_AccountSwitcher_Button"><div>@Alice</div></button>
       <a data-testid="AppTabBar_Profile_Link" href="/Bob">Profile</a>`);
     assert.equal(await readBrowserAccountPath(page, 300), null);
+
+    // 昵称以 @ 开头时，应识别真正的账号 handle 而非把昵称和 handle 判为冲突。
+    await page.setContent(`
+      <button data-testid="SideNav_AccountSwitcher_Button">
+        <div data-testid="UserAvatar-Container-Rubberduckyxox"></div>
+        <div>@Rubberducky82</div><div><span>@Rubberduckyxox</span></div>
+      </button>`);
+    assert.equal(await readBrowserAccountPath(page, 1000), '/Rubberduckyxox');
+
+    // X 新版前端缺少 data-testid 且侧栏为独立 <nav>（不在 <header> 内）时，从主导航栏读取。
+    await page.setContent(`
+      <nav><a href="/home">Home</a><a href="/explore">Explore</a><a href="/kkado081369">Profile</a></nav>
+      <header><div>Home</div><div>For you</div></header>
+      <article>@OtherUser</article>`);
+    assert.equal(await readBrowserAccountPath(page, 1000), '/kkado081369');
+
+    await page.setContent(`
+      <header>
+        <nav><a href="/home">Home</a><a href="/explore">Explore</a></nav>
+        <div>@DisplayOnly</div><div>@kkado081369</div>
+      </header>
+      <article>@OtherUser</article>`);
+    assert.equal(await readBrowserAccountPath(page, 1000), '/kkado081369');
   } finally { await browser.close(); }
 });
 

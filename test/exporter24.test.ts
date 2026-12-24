@@ -8,13 +8,18 @@ import {
   openExporter24, readExporter24Counts, readExporter24User,
 } from '../scripts/browser/exporter24.ts';
 
+function queryInput(press: () => Promise<unknown>, fill = async () => {}) {
+  return { first: () => ({ fill, press, isEditable: async () => true, focus: async () => {}, evaluate: async () => true }) };
+}
+
 test('reads the two counts from the exporter24 result card', async () => {
   const events: string[] = [];
   const page = {
     context: () => new EventEmitter(),
     waitForTimeout: async () => { events.push('wait'); },
     bringToFront: async () => { events.push('focus'); },
-    locator: () => ({ first: () => ({ fill: async () => { events.push('fill'); }, press: async () => { events.push('press'); } }) }),
+    locator: () => queryInput(async () => { events.push('press'); }, async () => { events.push('clear'); }),
+    keyboard: { insertText: async (character: string) => { events.push(character); } },
     getByText: (pattern: RegExp) => ({ first: () => (
       pattern.source.includes('alice')
         ? { waitFor: async () => {} }
@@ -28,7 +33,7 @@ test('reads the two counts from the exporter24 result card', async () => {
     }),
   };
   assert.deepEqual(await readExporter24Counts(page as any, 'alice'), { followers: 80500, following: 90 });
-  assert.deepEqual(events, ['wait', 'fill', 'wait', 'fill', 'wait', 'press']);
+  assert.deepEqual(events, ['wait', 'clear', ...'alice', 'wait', 'press']);
 });
 test('returns null when the extension page cannot be opened', async () => {
   const context = {
@@ -51,7 +56,8 @@ test('preserves the status of an X profile request rejected in exporter24', asyn
   const page = {
     context: () => context,
     waitForTimeout: async () => {},
-    locator: () => ({ first: () => ({ fill: async () => {}, press }) }),
+    locator: () => queryInput(press),
+    keyboard: { insertText: async () => {} },
     getByText: () => ({ first: () => ({ waitFor: async () => { throw new Error('result card unavailable'); } }) }),
   };
   await assert.rejects(readExporter24Counts(page as any, 'alice'), { status: 429, message: /UserByScreenName/ });
@@ -174,7 +180,8 @@ test('reads public counts without contacting the token endpoint when a token is 
   const page = {
     context: () => new EventEmitter(),
     waitForTimeout: async () => {},
-    locator: () => ({ first: () => ({ fill: async () => {}, press: async () => {} }) }),
+    locator: () => queryInput(async () => {}),
+    keyboard: { insertText: async () => {} },
     getByText: () => ({ first: () => ({ waitFor: async () => {}, innerText: async () => '' }) }),
     getByRole: (_role: string, options: { name: RegExp }) => ({
       first: () => ({

@@ -18,55 +18,56 @@ export function ensureHello(text: string): string {
 }
 
 const CONTACT = '+852 5712 7467';
-const hasContact = (text: string) => /\b852[\s().-]*5712[\s().-]*7467\b/.test(text);
+const hasContact = (text: string) => /\b852[\s().-]*5712[\s().-]*7467\b/.test(text) || text.replace(/\D/g, '').includes('85257127467');
 const mentionsWhatsApp = (text: string) => /\bwhats\s*app\b/i.test(text);
-const MAX_GUIDANCE_RETRIES = 3;
-const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
 
 type Conversation = Array<{ role: string; text: string }>;
-type DmInput = { stage: '回关后的第一条私信'; username: string } | { stage: '收到对方消息后的回复'; messages: Conversation };
+type CustomerReplyOptions = { round?: number; maxRounds?: number; hasIntroducedWhatsApp?: boolean };
+type DmInput =
+  | { stage: '回关后的第一条私信'; username: string }
+  | { stage: '收到对方消息后的回复'; messages: Conversation; round?: number; maxRounds?: number; hasIntroducedWhatsApp?: boolean };
 
 async function completeDm(client: any, input: DmInput, temperature: number, maxTokens: number): Promise<string> {
-  const messages = [
-    { role: 'system', content: readFileSync(new URL('./dm-skill.md', import.meta.url), 'utf8') },
-    { role: 'user', content: JSON.stringify(input) },
-  ];
-  let revision: typeof messages = [];
-  for (let attempt = 0; attempt <= MAX_GUIDANCE_RETRIES; attempt++) {
-    const response = await client.chat.completions.create({
-      model: process.env.LLM_MODEL, stream: false, temperature, max_tokens: maxTokens,
-      ...shortReplyOptions(), messages: [...messages, ...revision],
-    });
-    const choice = response.choices?.[0];
-    const text = choice?.message?.content?.trim();
-    if (choice?.finish_reason !== 'stop' || !text) {
-      const reason = ['stop', 'length', 'content_filter', 'tool_calls', 'function_call'].includes(choice?.finish_reason) ? choice.finish_reason : 'missing';
-      throw Object.assign(new Error('模型未返回完整私信'), { completionReason: reason });
-    }
-    if (input.stage !== '回关后的第一条私信') return text;
-    const welcome = ensureHello(text);
-    const segments = Array.from(sentences.segment(welcome));
-    if (segments.length === 1 && mentionsWhatsApp(welcome) && hasContact(welcome)) return welcome;
-    revision = [
-      { role: 'assistant', content: text },
-      { role: 'user', content: `请重写为一句英文，从 hello 开始，在同一句感谢关注并邀请对方添加 WhatsApp 客服 ${CONTACT}，只输出这句正文。` },
-    ];
+  const response = await client.chat.completions.create({
+    model: process.env.LLM_MODEL, stream: false, temperature, max_tokens: maxTokens,
+    ...shortReplyOptions(),
+    messages: [
+      { role: 'system', content: readFileSync(new URL('./dm-skill.md', import.meta.url), 'utf8') },
+      { role: 'user', content: JSON.stringify(input) },
+    ],
+  });
+  const choice = response.choices?.[0];
+  const text = choice?.message?.content?.trim();
+  if (choice?.finish_reason !== 'stop' || !text) {
+    const reason = ['stop', 'length', 'content_filter', 'tool_calls', 'function_call'].includes(choice?.finish_reason) ? choice.finish_reason : 'missing';
+    throw Object.assign(new Error('模型未返回完整私信'), { completionReason: reason });
   }
-  throw Object.assign(new Error('重试后仍缺少有效的 WhatsApp 引导'), { code: 'DM_WHATSAPP_GUIDANCE_MISSING' });
+  return text;
 }
 
-/** 使用 LLM 生成一句简短的欢迎私信，首句固定为 "hello"。 */
+/** 使用 LLM 生成一句简短的欢迎私信，首句固定为 "hello"，不包含 WhatsApp 引导。 */
 export async function generateDmReply(client: any, follower: { username: string }): Promise<string> {
   if (!client) {
     const name = /^[A-Za-z0-9_]{1,15}$/.test(follower.username) ? ` @${follower.username}` : '';
-    return `hello${name}, thanks for following and please add our customer service on WhatsApp at ${CONTACT} if you are interested in clothing.`;
+    return `hello${name}, thanks for following and nice to connect with you!`;
   }
-  return completeDm(client, { stage: '回关后的第一条私信', username: follower.username }, 0.8, 200);
+  const text = ensureHello(await completeDm(client, { stage: '回关后的第一条私信', username: follower.username }, 0.8, 200));
+  return mentionsWhatsApp(text) || hasContact(text) ? 'hello, thanks for following and nice to connect with you!' : text;
 }
 
-/** 根据本账号与对方的已记录对话生成后续回复。 */
-export async function generateCustomerReply(client: any, messages: Conversation): Promise<string> {
-  return completeDm(client, { stage: '收到对方消息后的回复', messages }, 0.7, 250);
+/** 根据本账号与对方的已记录对话生成后续回复，在最多 maxRounds 轮内完成 WhatsApp 引导。 */
+export async function generateCustomerReply(client: any, messages: Conversation, opts: CustomerReplyOptions = {}): Promise<string> {
+  const input: DmInput = {
+    stage: '收到对方消息后的回复',
+    messages,
+    ...(opts.round !== undefined ? { round: opts.round, maxRounds: opts.maxRounds ?? 3, hasIntroducedWhatsApp: Boolean(opts.hasIntroducedWhatsApp) } : {}),
+  };
+  const text = await completeDm(client, input, 0.7, 250);
+  const maxRounds = opts.maxRounds ?? 3;
+  if (opts.round !== undefined && opts.round >= maxRounds && !opts.hasIntroducedWhatsApp && !hasContact(text)) {
+    return `${text} For more information, please add our customer service on WhatsApp at ${CONTACT}.`;
+  }
+  return text;
 }
 
 /** 封装仅连接本机授权服务发送私信的客户端。 */

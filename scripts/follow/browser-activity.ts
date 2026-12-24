@@ -1,3 +1,4 @@
+import { checkXVerification } from '../browser/x-verification.ts';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Browser, BrowserContext, Page, Response, WebSocket } from 'playwright';
@@ -9,6 +10,7 @@ import { findCookieFile, loadCookieJar } from '../browser/cookies.ts';
 import type { ChatEvent, FollowEvent } from './activity-stream.ts';
 import { parseXChatFrame } from './xchat-websocket.ts';
 import { bindTaskPage } from '../browser/task-pages.ts';
+import { clickBrowserElement } from '../browser/browser-interaction.ts';
 
 const site = 'https://x.com';
 const notificationInterval = 60_000;
@@ -59,24 +61,44 @@ type WatchOptions = { accountId: string; username: string; signal: AbortSignal; 
   onChat: (event: ChatEvent) => void; onChatText: (event: ChatEvent, text: string) => void;
   onFollow: (event: FollowEvent) => void; onConnection: (connected: boolean) => void };
 
+const enterPinText = /(?:enter|input|unlock|recover).{0,38}\b(?:PIN|passcode)\b|(?:输入|輸入|解锁|解鎖).{0,12}(?:PIN|密码|密碼)/i;
+const createPinText = /(?:create|set up|new).{0,16}\b(?:PIN|passcode)\b|(?:创建|建立|设置|設定|新).{0,8}(?:PIN|密码|密碼)/i;
+const recoveryPinTitle = /^(?:Enter (?:your )?(?:PIN|passcode)|(?:请)?(?:输入|輸入)(?:PIN|密码|密碼))$/i;
+
+export function browserChatPinPrompt(page: Page) {
+  return page.getByText(enterPinText).or(page.getByText(createPinText)).filter({ visible: true }).first();
+}
+
 /** Ask the website to unlock X Chat using the account's existing PIN. */
 export async function unlockBrowserChat(page: Page, pin: string): Promise<boolean> {
-  const prompt = page.getByText(/(?:enter|input|unlock|recover).{0,38}\bPIN\b|(?:输入|輸入|解锁|解鎖).{0,12}PIN/i).filter({ visible: true }).first();
   const url = new URL(page.url());
-  const recovery = url.pathname === '/i/chat/pin/recovery';
-  if (url.origin !== site || !/^\d{4}$/.test(pin) || (!recovery && !await prompt.isVisible())) return false;
+  const pathname = url.pathname.replace(/\/+$/, '');
+  if (url.origin !== site || !/^\d{4}$/.test(pin) || pathname === '/i/chat/pin/creation') return false;
+  const recovery = pathname === '/i/chat/pin/recovery';
+  const prompt = page.getByText(enterPinText).filter({ visible: true });
+  if (!recovery && !await prompt.first().isVisible()) return false;
   const modal = page.getByRole('dialog').filter({ has: prompt }).filter({ visible: true });
   const overlays = page.getByTestId('xchatEmbedOverlays');
   const scope = await modal.count() === 1 ? modal : recovery ? overlays.or(page.getByTestId('xchatEmbedRoute')) : overlays;
-  if (await scope.getByText(/(?:create|set up|new).{0,16}\bPIN\b|(?:创建|建立|设置|設定|新).{0,8}PIN/i).first().isVisible()) return false;
+  if (await scope.getByText(createPinText).filter({ visible: true }).first().isVisible()) {
+    // A recovery screen can also offer to create a new passcode.
+    const recoveryTitle = scope.getByText(recoveryPinTitle).filter({ visible: true }).first();
+    if (!recovery || !await recoveryTitle.isVisible()) return false;
+  }
+  // The standalone recovery screen renders its PIN control outside the chat containers.
+  const standaloneRecovery = recovery && await page.getByTestId('pin-title').filter({ hasText: recoveryPinTitle, visible: true }).count() === 1;
+  const pinContainer = standaloneRecovery ? page.getByTestId('pin-code-input-container') : scope.getByTestId('pin-code-input-container');
   const slots = scope.locator('input[maxlength="1"]:visible');
-  const single = scope.locator('input[maxlength="4"]:visible, input[data-input-otp]:visible, input[type="password"]:visible');
+  const single = scope.locator('input[maxlength="4"]:visible, input[data-input-otp]:visible, input[type="password"]:visible')
+    .or(pinContainer.locator('input[type="text"][inputmode="numeric"]:visible'));
   if (await slots.count() === 4) {
     for (let n = 0; n < 4; n++) await slots.nth(n).press(pin[n], { timeout: 3_000 });
   } else if (await single.count() === 1) await single.fill(pin, { timeout: 3_000 });
   else return false;
-  const submit = scope.getByRole('button', { name: /^(?:Unlock|Continue|Confirm|Verify|Next|解锁|解鎖|继续|繼續|确认|確認|验证|驗證|下一步)$/i }).filter({ visible: true });
-  if (await submit.count() === 1 && await submit.isEnabled()) await submit.click({ timeout: 3_000 });
+  if (page.url() === url.href) {
+    const submit = scope.getByRole('button', { name: /^(?:Unlock|Continue|Confirm|Verify|Next|解锁|解鎖|继续|繼續|确认|確認|验证|驗證|下一步)$/i }).filter({ visible: true });
+    if (await submit.count() === 1 && await submit.isEnabled()) await clickBrowserElement(page, submit, { timeout: 3_000 });
+  }
   return true;
 }
 
@@ -87,6 +109,7 @@ export async function readBrowserChatText(page: Page, event: ChatEvent, tryUnloc
   const route = `/i/chat/${participants.sort((a, b) => BigInt(a) < BigInt(b) ? -1 : 1).join('-')}`;
   const conversation = page.locator(`a[href="${route}"]`).first();
   const text = page.getByTestId(`message-text-${event.messageId}`);
+  const pinPrompt = browserChatPinPrompt(page);
   const deadline = Date.now() + 18_000;
   const directAfter = Date.now() + 6_000;
   let directOpened = false;
@@ -96,10 +119,10 @@ export async function readBrowserChatText(page: Page, event: ChatEvent, tryUnloc
     await tryUnlock();
     if (new URL(page.url()).pathname.replace(/\/+$/, '') !== route && await conversation.isVisible()) {
       // Use the SPA link so navigating between conversations keeps the socket alive.
-      await conversation.click({ timeout: 1_500 }).catch(() => {});
+      await clickBrowserElement(page, conversation, { timeout: 1_500, signal }).catch(() => {});
     } else if (!directOpened && Date.now() >= directAfter && new URL(page.url()).origin === site &&
       /^\/i\/chat(?:\/|$)/.test(page.url().slice(site.length)) && !page.url().includes('/pin/') &&
-      new URL(page.url()).pathname.replace(/\/+$/, '') !== route && await page.getByTestId('dm-conversation-scroller').isVisible()) {
+      new URL(page.url()).pathname.replace(/\/+$/, '') !== route && !await pinPrompt.isVisible()) {
       directOpened = true;
       await page.goto(`${site}${route}`, { waitUntil: 'domcontentloaded', timeout: 12_000 });
     }
@@ -208,7 +231,10 @@ export async function watchBrowserActivity(context: BrowserContext, opts: WatchO
     await bindTaskPage(context, chat, 'chat');
     await chat.goto(`${site}/i/chat`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
     signal.throwIfAborted();
-    if ((await readBrowserAccountPath(chat))?.toLowerCase() !== `/${opts.username.toLowerCase()}`) throw new Error('聊天页登录身份与授权账号不一致，请检查 Cookie');
+    checkXVerification(chat.url());
+    const owner = await readBrowserAccountPath(chat);
+    checkXVerification(chat.url());
+    if (owner?.toLowerCase() !== `/${opts.username.toLowerCase()}`) throw new Error('聊天页登录身份与授权账号不一致，请检查 Cookie');
     authenticated = true;
     if (!hadSocket) socketDeadline = Date.now() + 90_000;
     for (const event of pending.splice(0)) dispatch(event, prepareMessage);
@@ -224,6 +250,8 @@ export async function watchBrowserActivity(context: BrowserContext, opts: WatchO
     nextNotificationLoad = Math.max(nextNotificationLoad, Date.now() + notificationInterval);
     while (!signal.aborted) {
       await delay(5_000, undefined, { signal });
+      checkXVerification(chat.url());
+      checkXVerification(notifications.url());
       if (!queuedMessages) await withChat(tryUnlock);
       if (!socket && Date.now() >= socketDeadline) {
         throw new Error(hadSocket ? 'X Chat WebSocket 已断开，准备重连' : 'X Chat 首次连接在 90 秒内未就绪');
@@ -247,28 +275,35 @@ export async function watchBrowserActivity(context: BrowserContext, opts: WatchO
   }
 }
 
-export async function withBitBrowserActivityContext(apiUrl: string, accountId: string, signal: AbortSignal, action: (context: BrowserContext) => Promise<void>) {
-  const file = await findCookieFile(accountId);
-  if (!file) throw new Error('账号缺少 Cookie 文件');
-  const jar = await loadCookieJar(file);
+export async function withBitBrowserActivityContext<T>(apiUrl: string, accountId: string, signal: AbortSignal, action: (context: BrowserContext) => Promise<T>,
+  { cookies, extensions = [] }: { cookies?: Awaited<ReturnType<BrowserContext['cookies']>>; extensions?: string[] } = {}) {
+  if (!cookies) {
+    const file = await findCookieFile(accountId);
+    if (!file) throw new Error('账号缺少 Cookie 文件');
+    cookies = (await loadCookieJar(file)).cookies;
+  }
   const client = new BitBrowserClient(apiUrl);
   const windowName = `x-bot-activity-${accountId}-${randomBytes(4).toString('hex')}`;
   await client.health();
   signal.throwIfAborted();
   const id = await client.createActivityWindow(windowName);
   let browser: Browser | undefined, opened = false;
+  const onAbort = () => { void browser?.close().catch(() => {}); };
+  signal.addEventListener('abort', onAbort, { once: true });
   try {
     if (!await client.isolated(id)) throw new Error('监听窗口数据同步未关闭');
     signal.throwIfAborted();
     opened = true;
-    const { ws } = await client.open(id, [], { loadExtensions: false, headless: bitBrowserHeadless() });
+    const { ws } = await client.open(id, extensions, { loadExtensions: extensions.length > 0, headless: bitBrowserHeadless() });
     signal.throwIfAborted();
     browser = await connectBitBrowserCDP(ws);
+    signal.throwIfAborted();
     const context = browser.contexts()[0];
     if (!context) throw new Error('监听窗口没有浏览器上下文');
-    await context.addCookies(jar.cookies);
-    await action(context);
+    await context.addCookies(cookies);
+    return await action(context);
   } finally {
+    signal.removeEventListener('abort', onAbort);
     const closed = !opened || await closeBitBrowserWindow(client, id, browser).then(() => true, () => false);
     if (closed) await client.deleteWindow(id).catch(() => console.warn(`监听窗口 ${windowName} 未能自动清理。`));
     else console.warn(`监听窗口 ${windowName} 未能确认关闭。`);

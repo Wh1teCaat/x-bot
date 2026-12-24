@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { AccountStore } from '../src/account-store.ts';
-import { createCustomerService } from '../scripts/follow/customer-service.ts';
+import { createCustomerService, failureDetail } from '../scripts/follow/customer-service.ts';
 import { generateCustomerReply, generateDmReply } from '../scripts/follow/dm-reply.ts';
 
 test('DeepSeek 短私信关闭推理，其他模型不添加专有参数', async () => {
@@ -23,7 +23,7 @@ test('DeepSeek 短私信关闭推理，其他模型不添加专有参数', async
   } finally { if (old === undefined) delete process.env.LLM_BASE_URL; else process.env.LLM_BASE_URL = old; }
 });
 
-test('客服失败日志包含阶段和模型结束状态，不泄露消息或服务错误详情', async () => {
+test('客服失败日志包含阶段、模型结束状态和已知安全错误，不泄露消息或服务错误详情', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'customer-errors-'));
   const logged: string[] = [], original = console.error;
   try {
@@ -37,6 +37,8 @@ test('客服失败日志包含阶段和模型结束状态，不泄露消息或�
     await service.drain(); await service.close();
     assert.match(logged[0], /阶段：生成回复；模型结束状态 length/);
     assert.doesNotMatch(logged[0], /private|4826/);
+    assert.equal(failureDetail(new Error('发信前未进入目标会话')), '发信前未进入目标会话');
+    assert.equal(failureDetail(new Error('secret token leaked')), '具体原因未识别');
   } finally { console.error = original; rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -132,85 +134,90 @@ test('an incoming message while a welcome is being generated suppresses the sepa
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('both PIN settings use one welcome and an incoming message gets a contextual reply', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'customer-welcome-'));
+test('welcome sends greeting first, replies up to 3 rounds with WhatsApp guidance, and ignores round 4', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'customer-rounds-'));
   try {
-    const store = new AccountStore(dir);
-    store.upsert({ uuid: '1', username: 'a', authenticated: true });
-    store.upsert({ uuid: '2', username: 'b', authenticated: true });
-    store.setXChatPin('1', '4826'); store.close();
-    const sent: Array<[string, string]> = [];
-    const welcome = 'hello, thanks for following and please reach us on WhatsApp at +852 5712 7467.';
-    const service = createCustomerService({ dataDir: dir,
+    const sent: string[] = [];
+    const seenRounds: Array<{ round: number; hasIntroducedWhatsApp: boolean }> = [];
+    const service = createCustomerService({ dataDir: dir, followUpMs: 60_000,
       llm: () => ({ chat: { completions: { create: async (request: any) => {
         const input = JSON.parse(request.messages[1].content);
-        if (input.stage === '收到对方消息后的回复') {
-          assert.deepEqual(input.messages.map(message => message.text), [welcome, 'No thanks']);
-        }
-        const content = input.stage === '回关后的第一条私信' ? welcome : 'Understood, thanks for letting me know.';
-        return { choices: [{ finish_reason: 'stop', message: { content } }] };
+        if (input.stage === '回关后的第一条私信') return { choices: [{ finish_reason: 'stop', message: { content: 'hello, thanks for following!' } }] };
+        seenRounds.push({ round: input.round, hasIntroducedWhatsApp: input.hasIntroducedWhatsApp });
+        return { choices: [{ finish_reason: 'stop', message: { content: `Reply round ${input.round}` } }] };
       } } } }),
-      createReader: async () => ({ decrypt: async () => 'No thanks', close() {} }),
-      dm: { send: async (account, _peer, text) => { sent.push([account, text]); } } });
-    for (const account of ['1', '2']) assert.equal(service.queueWelcome(account, '3', 'alice'), true);
+      dm: { send: async (_account, _peer, text) => { sent.push(text); } } });
+    assert.equal(service.queueWelcome('1', '3', 'alice'), true);
     await service.drain();
-    assert.deepEqual(sent, [['1', welcome], ['2', welcome]]);
-    assert.equal(service.queueWelcome('1', '3', 'alice'), false);
-    service.chat({ eventId: 'e', messageId: '1', accountId: '1', senderId: '3', conversationId: '1:3', encodedEvent: 'cipher' });
+    assert.deepEqual(sent, ['hello, thanks for following!']);
+    for (let i = 1; i <= 4; i++) {
+      service.dm({ eventId: `e${i}`, messageId: String(i), accountId: '1', senderId: '3', text: `User message ${i}` });
+      await service.drain();
+    }
     await service.close();
-    assert.deepEqual(sent.slice(2), [['1', 'Understood, thanks for letting me know.']]);
-    const db = new DatabaseSync(join(dir, 'customer-service.sqlite'), { readOnly: true });
-    try { assert.equal(db.prepare('SELECT 1 FROM customer_followups').get(), undefined); } finally { db.close(); }
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
-
-test('exhausted WhatsApp validation stops an invalid welcome from being sent', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'customer-guidance-failed-'));
-  try {
-    const stages: string[] = [], sent: string[] = [];
-    const service = createCustomerService({ dataDir: dir,
-      llm: () => ({ chat: { completions: { create: async (request: any) => {
-        stages.push(JSON.parse(request.messages[1].content).stage);
-        return { choices: [{ finish_reason: 'stop', message: { content: 'Thanks!' } }] };
-      } } } }),
-      dm: { send: async (_a, _b, text) => { sent.push(text); } },
-    });
-    service.queueWelcome('1', '3', 'alice');
-    service.dm({ eventId: 'e', messageId: '1', accountId: '1', senderId: '4', text: 'Hi' });
-    await service.close();
-    assert.deepEqual(stages, [...Array(4).fill('回关后的第一条私信'), '收到对方消息后的回复']);
-    assert.deepEqual(sent, ['Thanks!']);
+    assert.deepEqual(seenRounds, [
+      { round: 1, hasIntroducedWhatsApp: false },
+      { round: 2, hasIntroducedWhatsApp: false },
+      { round: 3, hasIntroducedWhatsApp: false },
+    ]);
+    assert.equal(sent.length, 4); // welcome + 3 replies
+    assert.equal(sent[1], 'Reply round 1');
+    assert.equal(sent[2], 'Reply round 2');
+    assert.match(sent[3], /^Reply round 3.*WhatsApp.*\+852 5712 7467/);
     const db = new DatabaseSync(join(dir, 'customer-service.sqlite'), { readOnly: true });
     try {
-      assert.equal(db.prepare('SELECT state FROM welcomes').get()?.state, 'failed');
-      assert.equal(db.prepare("SELECT state FROM messages WHERE role='user'").get()?.state, 'done');
+      assert.equal(db.prepare("SELECT state FROM messages WHERE event_key='dm:1:4'").get()?.state, 'ignored');
+      assert.equal(db.prepare('SELECT state FROM customer_followups').get()?.state, 'cancelled');
     } finally { db.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('without a model both PIN settings use the preset welcome', async () => {
+test('no-reply timer sends WhatsApp followup after timeout and is cancelled if peer replies', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'customer-timer-'));
+  try {
+    const sent: Array<{ peer: string; text: string }> = [];
+    const service = createCustomerService({ dataDir: dir, followUpMs: 30,
+      llm: () => ({ chat: { completions: { create: async () => ({ choices: [{ finish_reason: 'stop', message: { content: 'hello, thanks for following!' } }] }) } } }),
+      dm: { send: async (_account, peer, text) => { sent.push({ peer, text }); } } });
+    service.queueWelcome('1', '3', 'alice');
+    service.queueWelcome('1', '4', 'bob');
+    await service.drain();
+    service.observeBrowserChat({ eventId: 'c1', messageId: 'm1', accountId: '1', senderId: '4', conversationId: '1:4' });
+    await new Promise(resolve => setTimeout(resolve, 80));
+    await service.drain();
+    await service.close();
+    const peer3 = sent.filter(m => m.peer === '3').map(m => m.text);
+    const peer4 = sent.filter(m => m.peer === '4').map(m => m.text);
+    assert.equal(peer3.length, 2);
+    assert.doesNotMatch(peer3[0], /WhatsApp/i);
+    assert.match(peer3[1], /WhatsApp.*\+852 5712 7467/);
+    assert.equal(peer4.length, 1);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('without a model preset welcome has no WhatsApp and schedules followup timer', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'customer-no-model-'));
   try {
-    const store = new AccountStore(dir);
-    store.upsert({ uuid: '1', username: 'a', authenticated: true });
-    store.upsert({ uuid: '2', username: 'b', authenticated: true });
-    store.setXChatPin('2', '4826'); store.close();
     const sent: Array<{ account: string; text: string }> = [];
-    const service = createCustomerService({ dataDir: dir, dm: { send: async (account, _peer, text) => { sent.push({ account, text }); } } });
+    const service = createCustomerService({ dataDir: dir, followUpMs: 60_000, dm: { send: async (account, _peer, text) => { sent.push({ account, text }); } } });
     assert.equal(service.queueWelcome('1', '3', 'alice'), true);
     assert.equal(service.queueWelcome('2', '3', 'alice'), true);
     await service.close();
     assert.deepEqual(sent.map(message => message.account), ['1', '2']);
     assert.equal(sent[0].text, sent[1].text);
-    assert.match(sent[0].text, /WhatsApp.*\+852 5712 7467/);
+    assert.match(sent[0].text, /^hello @alice,/);
+    assert.doesNotMatch(sent[0].text, /WhatsApp/i);
+    const db = new DatabaseSync(join(dir, 'customer-service.sqlite'), { readOnly: true });
+    try { assert.equal(db.prepare("SELECT COUNT(*) AS c FROM customer_followups WHERE state='pending'").get()?.c, 2); }
+    finally { db.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('upgrade cancels unsent timers only for the active account', async () => {
+test('startFollowupMonitoring pauses offline pending timers only for the active account', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'customer-old-timer-'));
   try {
     const sent: string[] = [];
-    const options = { dataDir: dir, accountId: '1',
+    const options = { dataDir: dir, accountId: '1', requireConnection: true,
       dm: { send: async (_a: string, _b: string, text: string) => { sent.push(text); } } };
     await createCustomerService(options).close();
     const db = new DatabaseSync(join(dir, 'customer-service.sqlite'));
@@ -220,9 +227,11 @@ test('upgrade cancels unsent timers only for the active account', async () => {
       insert.run('1', '4', 'unverified');
       insert.run('1', '5', 'uncertain');
       insert.run('2', '3', 'pending');
-      await createCustomerService(options).close();
+      const service = createCustomerService(options);
+      service.startFollowupMonitoring();
+      await service.close();
       assert.deepEqual(db.prepare('SELECT state FROM customer_followups ORDER BY account_id,peer_id').all().map(row => row.state),
-        ['cancelled', 'cancelled', 'uncertain', 'pending']);
+        ['unverified', 'unverified', 'uncertain', 'pending']);
       assert.deepEqual(sent, []);
     } finally { db.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }

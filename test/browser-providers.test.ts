@@ -10,13 +10,14 @@ import { discoverBrowserFashionTarget } from '../scripts/clone_user/browser-fash
 import { withChatPageLock } from '../scripts/follow/account-outbox-lock.ts';
 
 const options = { skip: process.env.XBOT_BROWSER_TEST !== '1', timeout: 25_000 };
+const recentIso = new Date().toISOString();
 const profile = `<a data-testid="AppTabBar_Profile_Link" href="/owner">Owner</a>
   <main data-testid="primaryColumn"><div data-testid="UserName">Target<br>@target</div><div data-testid="UserDescription">Independent fashion coverage</div>
   <button data-testid="2-follow">Follow</button><a href="/target/verified_followers">2.5K Followers</a></main>
-  <article data-testid="tweet"><a href="/target/status/100"><time>Now</time></a><div data-testid="tweetText">Newest</div><button data-testid="reply">60</button></article>
-  <article data-testid="tweet"><a href="/other/status/999"><time>Now</time></a><div data-testid="tweetText">Other author</div></article>
+  <article data-testid="tweet"><a href="/target/status/100"><time datetime="${recentIso}">Now</time></a><div data-testid="tweetText">Newest</div><button data-testid="reply">60</button></article>
+  <article data-testid="tweet"><a href="/other/status/999"><time datetime="${recentIso}">Now</time></a><div data-testid="tweetText">Other author</div></article>
   <article data-testid="tweet"><span data-testid="socialContext">Pinned</span><a href="/target/status/50"><time>Old</time></a></article>
-  <article data-testid="tweet"><a href="/target/status/99"><time>Earlier</time></a><div data-testid="tweetText">Earlier</div></article>`;
+  <article data-testid="tweet"><a href="/target/status/99"><time datetime="${recentIso}">2h</time></a><div data-testid="tweetText">Earlier</div></article>`;
 
 async function launch() {
   return chromium.launch({ headless: true, executablePath: existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' });
@@ -30,23 +31,27 @@ test('browser discovery reads identity, followers and reply counts from pages wi
     await page.route('https://x.com/**', route => {
       const url = new URL(route.request().url());
       urls.push(url.href);
+      const query = url.searchParams.get('q');
       const body = url.pathname === '/search'
-        ? `<a data-testid="AppTabBar_Profile_Link" href="/owner">Owner</a>
-           <div data-testid="UserCell"><a href="/agency">@agency</a><a href="/bioMention">@bioMention</a></div>
-           <div data-testid="UserCell"><a href="/target">@target</a></div>`
+        ? `<a data-testid="AppTabBar_Profile_Link" href="/owner">Owner</a><main data-testid="primaryColumn">
+           ${query === 'fashion'
+             ? `<article data-testid="tweet"><a href="/agency/status/11"><time>1d</time></a><a href="/bioMention">@bioMention</a><button data-testid="reply">45</button></article>
+                <article data-testid="tweet"><a href="/target/status/22"><time>1h</time></a><button data-testid="reply">35</button></article>`
+             : '<h2>No results for this term</h2>'}</main>`
         : url.pathname === '/agency'
-          ? profile.replaceAll('target', 'agency').replace('2-follow', '3-follow').replace('Independent fashion coverage', 'Public tax enquiries')
+          ? profile.replaceAll('target', 'agency').replace('2-follow', '3-follow').replaceAll(recentIso, '2020-01-01T00:00:00.000Z')
           : profile;
       return route.fulfill({ contentType: 'text/html', body });
     });
     assert.deepEqual(await readBrowserProfile(page, 'owner', 'target'), { id: '2', username: 'target', followers: 2500 });
     assert.deepEqual((await readBrowserPosts(page, 'target')).map(post => post.id), ['100', '99']);
     const reserved: string[] = [];
-    const result = await discoverBrowserFashionTarget(page, 'owner', { accountId: '1', queries: ['fashion'], minFollowers: 1000, minReplies: 50, requiredPosts: 1, maxCandidates: 10,
+    const result = await discoverBrowserFashionTarget(page, 'owner', { accountId: '1', queries: ['fashion campaigns', 'fashion'], minFollowers: 1000, minReplies: 50, requiredPosts: 1, maxCandidates: 10,
       isAvailable: candidate => candidate.id !== '1', reserve: candidate => { reserved.push(candidate.id); return true; } });
     assert.equal(result, 'target');
     assert.deepEqual(reserved, ['2']);
-    assert.ok(urls.some(url => url.includes('/search?')));
+    const searches = urls.filter(url => url.includes('/search?')).map(url => new URL(url).searchParams.get('q'));
+    assert.deepEqual(searches, ['fashion campaigns', 'fashion']);
     assert.ok(urls.includes('https://x.com/agency'));
     assert.ok(!urls.includes('https://x.com/bioMention'));
     assert.ok(urls.every(url => !url.includes('/api/')));

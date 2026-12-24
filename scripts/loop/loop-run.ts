@@ -9,7 +9,7 @@ import { stageLabels } from '../../src/console-data.ts';
 import { connectTestingBrowser } from '../browser/browser-connection.ts';
 import { createProfileVisitDelay, pageAction } from '../browser/action-delay.ts';
 import { openExporter24, readExporter24Counts } from '../browser/exporter24.ts';
-import { ExporterError, ExporterRetryExhaustedError, isRetryableExporterError, nextExporter24LookupRetry } from '../browser/exporter-retry.ts';
+import { ExporterError, ExporterRetryExhaustedError, isResultCardTimeout, isRetryableExporterError, nextExporter24LookupRetry } from '../browser/exporter-retry.ts';
 import { isXLogoOnly, XPageLogoTimeout } from '../browser/x-page-logo.ts';
 import { FollowerCheckpoints, FOLLOWER_INTERVAL_MS } from '../browser/follower-batch.ts';
 import { openXPorter, readXPorterFollowerBatch } from '../browser/xporter.ts';
@@ -17,7 +17,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
-import { findBloggerPosts, getCollectorPage, scanAndExport } from '../replies/reply-export.ts';
+import { EmptyReplyScanError, findBloggerPosts, getCollectorPage, scanAndExport } from '../replies/reply-export.ts';
+import { advanceReplyPostState, handleEmptyReplyExportFailure, resetPostTransientState } from './reply-export-failure.ts';
 import { findSavedReplyExport } from '../replies/reply-export-history.ts';
 import { enrichCsv, partitionFollowerCandidates, partitionReplyCandidates } from '../replies/reply-candidates.ts';
 import { readProfileCounts } from '../replies/profile-counts.ts';
@@ -265,7 +266,27 @@ try {
   if (stage === 'export') {
     const saved = state.export ?? await findSavedReplyExport(db, state.followAccountId, state.post.url, runId);
     if (saved) console.log(`复用同一账号的已验证回复 CSV：${saved.count} 条。`);
-    state.export = saved ?? await scanAndExport(await getPage(), state.post, '.data/reply-exports', guardX);
+    try {
+      state.export = saved ?? await scanAndExport(await getPage(), state.post, '.data/reply-exports', guardX);
+    } catch (error) {
+      if (!(error instanceof EmptyReplyScanError) || state.singlePost) throw error;
+      const { entry, nextStage, nextStatus } = handleEmptyReplyExportFailure(state, error, { noFollowers: args.noFollowers });
+      const output = join('.data/loop-runs', `${runId}.json`);
+      await writeFile(`${output}.tmp`, JSON.stringify({ runId, target: state.target, blogger: state.blogger, options, posts: state.posts, postIndex: state.postIndex, phase: state.phase, results: state.results, failedPosts: state.failedPosts }, null, 2), { mode: 0o600 });
+      await rename(`${output}.tmp`, output);
+      resilience.ensureClosed(pageScope);
+      resilience.resolve(runId, 'export');
+      stage = nextStage; persist(nextStatus);
+      console.warn(`帖 ${entry.postIndex + 1}/${state.posts.length} 回复导出重试后仍为空，保留待补抓状态（不计入已处理、不生成关注候选）：${entry.reason}；补抓入口：${entry.retryCommand}`);
+      if (nextStage === 'export') {
+        console.log(`转入下一条帖子 ${state.postIndex + 1}/${state.posts.length}：${state.post.url}`);
+      } else if (nextStage === 'done') {
+        console.log(`所有帖子已遍历完成（${state.failedPosts.length} 条待补抓）；粉丝任务由定时调度串行处理。结果 ${output}`);
+      } else {
+        console.log(`所有帖子已遍历完成（${state.failedPosts.length} 条待补抓），转入博主粉丝导出。`);
+      }
+      continue;
+    }
     if (state.export.text) {
       state.post.text = state.export.text;
       state.target = `判断候选用户的回复是否与博主 @${state.blogger} 的这条帖子主题相关；帖子内容：${state.export.text.slice(0, 500)}`;
@@ -342,6 +363,8 @@ try {
   }
   // 优先复用 CSV 和断点。API 暂不可用时，本轮剩余候选改用扩展和主页补数。
   if (stage === 'qualify') {
+    // 已耗尽的旧断点只会在用户恢复任务时再次进入，给本次恢复独立的重试预算。
+    if (state.exporterLookupRetry?.nextAt === null) state.exporterLookupRetry = undefined;
     state.profileCounts ??= {};
     const allCandidates = [...state.direct, ...state.candidates];
     const hasBoth = candidate => candidate.followers !== undefined && candidate.following !== undefined;
@@ -408,8 +431,15 @@ try {
             } catch (error) {
               if (resilience.circuit(pageScope)?.state === 'open') throw error;
               if (isRetryableExporterError(error)) {
-                const retry = state.exporterLookupRetry = nextExporter24LookupRetry(key, state.exporterLookupRetry);
-                if (!retry.nextAt) throw new ExporterRetryExhaustedError(error);
+                const retry = state.exporterLookupRetry = nextExporter24LookupRetry(key, state.exporterLookupRetry, Date.now(), error);
+                if (!retry.nextAt) {
+                  if (!isResultCardTimeout(error)) {
+                    throw new ExporterRetryExhaustedError(error);
+                  }
+                  state.exporterLookupRetry = undefined;
+                  console.warn('exporter24 结果卡片持续超时，停止使用扩展，交给现有主页读数流程核验。');
+                  break;
+                }
                 throw new ExporterError(`exporter24 查询 @${candidate.username} 暂时失败：${String(error?.message || error).split('\n', 1)[0]}`, true, error);
               }
               if (state.exporterLookupRetry?.username === key) state.exporterLookupRetry = undefined;
@@ -572,39 +602,27 @@ try {
         follow: state.follow,
         followSkipped: Boolean(state.followSkipped),
       });
-      await writeFile(`${output}.tmp`, JSON.stringify({ runId, target: state.target, blogger: state.blogger, options, posts: state.posts, postIndex: state.postIndex, phase: state.phase, results: state.results }, null, 2), { mode: 0o600 });
+      await writeFile(`${output}.tmp`, JSON.stringify({ runId, target: state.target, blogger: state.blogger, options, posts: state.posts, postIndex: state.postIndex, phase: state.phase, results: state.results, failedPosts: state.failedPosts ?? [] }, null, 2), { mode: 0o600 });
       await rename(`${output}.tmp`, output);
       if (!state.followSkipped) markProcessed(state.follow.matched.map(record => ({ username: record.username })));
       resilience.resolve(runId, 'follow');
       if (state.phase === 'replies' && !state.followSkipped) processedPosts.mark(state.followAccountId, state.post?.url, runId);
       if (state.followSkipped) console.log('本批关注已跳过，继续下一批。');
-      state.followConfirmation = undefined;
-      state.followSkipped = false;
-      state.pendingFollowPath = undefined;
-      state.export = undefined;
-      state.direct = [];
-      state.candidates = [];
-      state.evaluations = [];
-      state.qualify = null;
-      state.follow = undefined;
-      state.followTargetIds = undefined;
+      resetPostTransientState(state);
       if (state.singlePost) {
         stage = 'done'; persist('completed');
         console.log(`单帖回复处理完成：${state.singlePostUrl || state.post?.url}；结果 ${output}`);
       } else if (state.phase === 'replies') {
-        state.postIndex++;
-        if (state.postIndex < state.posts.length) {
-          state.post = state.posts[state.postIndex];
-          stage = 'export'; persist('running');
+        const { nextStage, nextStatus } = advanceReplyPostState(state, { noFollowers: args.noFollowers });
+        stage = nextStage; persist(nextStatus);
+        if (nextStage === 'export') {
           console.log(`转入下一条帖子 ${state.postIndex + 1}/${state.posts.length}：${state.post.url}`);
-        } else if (args.noFollowers) {
-          stage = 'done'; persist('completed');
-          console.log(`所有帖子处理完毕；粉丝任务由定时调度串行处理。结果 ${output}`);
+        } else if (nextStage === 'done') {
+          const pending = state.failedPosts?.length ? `（另有 ${state.failedPosts.length} 条待补抓）` : '';
+          console.log(`所有帖子处理完毕${pending}；粉丝任务由定时调度串行处理。结果 ${output}`);
         } else {
-          state.phase = 'followers';
-          state.post = null;
-          stage = 'followers-export'; persist('running');
-          console.log('所有帖子处理完毕，转入博主粉丝导出。');
+          const pending = state.failedPosts?.length ? `（另有 ${state.failedPosts.length} 条待补抓）` : '';
+          console.log(`所有帖子处理完毕${pending}，转入博主粉丝导出。`);
         }
       } else {
         if (state.followerBatch) {

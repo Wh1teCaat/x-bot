@@ -1,3 +1,4 @@
+import { XVerificationRequired, isXVerification } from '../browser/x-verification.ts';
 import { xAccountApiEnabled } from '../../src/runtime-config.ts';
 /** 独立的回关监听 + 私信回复命令：npm run follow-reply -- <账号数字ID> [--mock] [--app]。 */
 
@@ -137,7 +138,8 @@ async function runReal(accountId: string): Promise<void> {
     let llm: any = null;
     const llmConfigured = Boolean(process.env.LLM_API_KEY && process.env.LLM_MODEL && process.env.LLM_BASE_URL);
     const ensureLlm = () => { if (!llm) llm = makeLlm(); return llm; };
-    const customer = createCustomerService({ llm: llmConfigured ? ensureLlm : undefined, dm: dmClient, accountId });
+    const customer = createCustomerService({ llm: llmConfigured ? ensureLlm : undefined, dm: dmClient, requireConnection: true, accountId });
+    customer.startFollowupMonitoring();
     let streamConnected = false;
     const scan = () => { for (const item of completedInboundFollows()) if (item.account_id === accountId) customer.queueWelcome(item.account_id, item.target_id, item.username); };
     const noOutbox = process.argv.includes('--no-outbox');
@@ -147,6 +149,7 @@ async function runReal(accountId: string): Promise<void> {
 
     const connection = (ready: boolean, state: string) => {
       streamConnected = ready;
+      customer.setConnection(ready);
       telemetry.stage(state, ready ? 'running' : 'waiting');
     };
     const onFollow = (event: FollowEvent) => {
@@ -212,6 +215,7 @@ async function runReal(accountId: string): Promise<void> {
           try {
             const context = browser.contexts()[0];
             if (!context) throw new Error('共享浏览器没有上下文');
+            if (context.pages().some(page => isXVerification(page.url()))) throw new XVerificationRequired();
             const recovery = createBrowserFollowerRecovery(context, accountId, controller.signal, onFollow);
             try {
               await watchBrowserActivity(context, {
@@ -223,6 +227,7 @@ async function runReal(accountId: string): Promise<void> {
                 onFollow,
                 onChat: event => {
                   console.log(`WebSocket 收到 XChat 消息：账号 ${accountId}，发送者 ${event.senderId}，消息 ID ${event.messageId}。`);
+                  customer.observeBrowserChat(event);
                 },
                 onChatText: customer.browserChat,
                 onConnection: ready => {
@@ -232,7 +237,14 @@ async function runReal(accountId: string): Promise<void> {
               });
             } finally { await recovery.close(); }
           } finally { await browser.close().catch(() => {}); }
-        } catch {
+        } catch (error) {
+          if (error instanceof XVerificationRequired && !controller.signal.aborted) {
+            browserOutbox.bind(undefined);
+            connection(false, error.message);
+            console.warn(error.message);
+            await delay(15 * 60_000, undefined, { signal: controller.signal }).catch(() => {});
+            continue;
+          }
           if (!controller.signal.aborted) console.warn('网页监听中断，30 秒后重试。请检查 Playwright 浏览器和 X Cookie。');
         } finally { browserOutbox.bind(undefined); }
         await delay(30_000, undefined, { signal: controller.signal }).catch(() => {});

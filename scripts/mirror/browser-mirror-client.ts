@@ -5,7 +5,7 @@ import { readBrowserProfile, readBrowserPosts } from '../browser/browser-profile
 import { waitForAccountAction } from '../follow/account-outbox-lock.ts';
 import { withExporterLock } from '../browser/exporter-lock.ts';
 import { resolve } from 'node:path';
-import { typeDmText } from '../follow/browser-dm-send.ts';
+import { clickBrowserElement, scrollBrowserPage, typeBrowserText } from '../browser/browser-interaction.ts';
 
 export async function createBrowserMirrorClient(accountId: string, { openTask = openBrowserAccountTask, root = '.data' } = {}) {
   const task = await openTask(accountId);
@@ -34,7 +34,7 @@ export async function createBrowserMirrorClient(accountId: string, { openTask = 
         for (const post of await readBrowserPosts(page, target.username)) found.set(post.id, post);
         if (sinceId && [...found.keys()].some(id => BigInt(id) <= BigInt(sinceId))) reached = true;
         if ((sinceId && reached) || (!sinceId && found.size >= 3)) break;
-        await page.mouse.wheel(0, 1000);
+        await scrollBrowserPage(page, 1000);
         await page.waitForTimeout(1200);
       }
       if (!reached) throw new Error('浏览器尚未读取到镜像水位，保留断点');
@@ -58,8 +58,7 @@ export async function createBrowserMirrorClient(accountId: string, { openTask = 
         const editor = composer.getByTestId('tweetTextarea_0');
         await editor.waitFor({ state: 'visible', timeout: 15_000 });
         if ((await editor.innerText()).trim()) throw new Error('镜像发布页面存在未发送草稿');
-        await editor.focus();
-        await typeDmText(text, char => page.keyboard.insertText(char), ms => page.waitForTimeout(ms));
+        await typeBrowserText(page, editor, text);
         if (mediaUrls.length) {
           const files = [];
           for (const url of mediaUrls) {
@@ -79,8 +78,16 @@ export async function createBrowserMirrorClient(accountId: string, { openTask = 
         const send = composer.getByTestId('tweetButton');
         await send.waitFor({ state: 'visible', timeout: 15_000 });
         const response = page.waitForResponse(r => new URL(r.url()).hostname === 'x.com' && /\/CreateTweet$/.test(new URL(r.url()).pathname), { timeout: 30_000 }).catch(() => null);
-        db.prepare("INSERT INTO posts VALUES (?,?,'uncertain') ON CONFLICT(account,fingerprint) DO UPDATE SET state='uncertain'").run(accountId, fingerprint);
-        await send.click({ timeout: 10_000 });
+        await clickBrowserElement(page, send, {
+          timeout: 10_000,
+          guard: () => assertBrowserOwner(page, username),
+          beforeCommit: async () => {
+            if (new URL(page.url()).pathname !== '/compose/post' || (await editor.innerText()).trim() !== text.trim()) {
+              throw new Error('镜像草稿或页面未通过核对');
+            }
+            db.prepare("INSERT INTO posts VALUES (?,?,'uncertain') ON CONFLICT(account,fingerprint) DO UPDATE SET state='uncertain'").run(accountId, fingerprint);
+          },
+        });
         const result = await response;
         if (result?.status() === 429) {
           db.prepare('DELETE FROM posts WHERE account=? AND fingerprint=?').run(accountId, fingerprint);

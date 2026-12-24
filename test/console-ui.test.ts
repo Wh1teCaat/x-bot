@@ -135,25 +135,28 @@ test('console expands account logs, preserves expansion on refresh, filters and 
   } finally { await browser.close(); }
 });
 
-test('account settings look up one username and update the selected PIN', { skip: process.env.XBOT_BROWSER_TEST !== '1' }, async () => {
+test('account settings manage the selected PIN by username or UID', { skip: process.env.XBOT_BROWSER_TEST !== '1' }, async () => {
   const executablePath = existsSync(chromium.executablePath()) ? chromium.executablePath() : '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
   const browser = await chromium.launch({ headless: true, executablePath });
   try {
     const page = await browser.newPage();
     const paths: string[] = [];
+    const uid = '1886867120803495936';
     await page.route('http://console.test/**', async route => {
       const path = new URL(route.request().url()).pathname;
       if (path === '/cookies') return route.fulfill({ contentType: 'text/html', body: readFileSync(new URL('../src/index.html', import.meta.url), 'utf8') });
       paths.push(path);
-      if (path.endsWith('/browser-status')) return route.fulfill({ json: { user: { id: '42', username: 'Alice', name: 'Alice' }, authorized: false, browserReady: true, hasXChatPin: false } });
-      assert.equal(path, '/api/accounts/42/xchat-pin');
+      if (path === '/api/accounts/by-username/Alice/browser-status') return route.fulfill({ json: { user: { id: '42', username: 'Alice', name: 'Alice' }, authorized: false, browserReady: true, hasXChatPin: false } });
+      if (path === `/api/accounts/${uid}/browser-status`) return route.fulfill({ json: { user: { id: uid, username: '', name: uid }, authorized: false, hasCookie: true, hasXChatPin: false } });
+      assert.ok(path === '/api/accounts/42/xchat-pin' || path === `/api/accounts/${uid}/xchat-pin`);
       const { pin } = route.request().postDataJSON();
       assert.ok(pin === '0042' || pin === null);
       return route.fulfill({ json: { hasXChatPin: pin !== null } });
     });
     await page.goto('http://console.test/cookies');
     assert.deepEqual(paths, []);
-    await page.getByLabel('X 用户名').fill('@Alice');
+    const query = page.getByLabel('UID 或 X 用户名');
+    await query.fill('@Alice');
     await page.getByRole('button', { name: '检查浏览器状态' }).click();
     await page.getByText('浏览器已就绪').waitFor();
     assert.equal(await page.getByRole('button', { name: '创建比特窗口' }).count(), 0);
@@ -163,6 +166,16 @@ test('account settings look up one username and update the selected PIN', { skip
     await page.getByText('已保存 PIN', { exact: true }).waitFor();
     await page.getByRole('button', { name: '移除 PIN' }).click();
     await page.getByText('未保存 PIN', { exact: true }).waitFor();
-    assert.deepEqual(paths, ['/api/accounts/by-username/Alice/browser-status', '/api/accounts/42/xchat-pin', '/api/accounts/42/xchat-pin']);
+
+    await query.fill(uid);
+    await page.getByLabel('XChat PIN').waitFor({ state: 'hidden' });
+    assert.equal(await query.inputValue(), uid);
+    await page.getByRole('button', { name: '检查浏览器状态' }).click();
+    await page.getByText(`UID ${uid} · 未录入用户名`).waitFor();
+    await page.getByLabel('XChat PIN').fill('0042');
+    await page.getByRole('button', { name: '保存 PIN', exact: true }).click();
+    await page.getByText('已保存 PIN', { exact: true }).waitFor();
+    assert.deepEqual(paths, ['/api/accounts/by-username/Alice/browser-status', '/api/accounts/42/xchat-pin', '/api/accounts/42/xchat-pin',
+      `/api/accounts/${uid}/browser-status`, `/api/accounts/${uid}/xchat-pin`]);
   } finally { await browser.close(); }
 });

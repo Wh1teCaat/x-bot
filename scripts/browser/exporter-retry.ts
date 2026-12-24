@@ -3,11 +3,20 @@ import type { DatabaseSync } from 'node:sqlite';
 const EXPORTER24_LOOKUP_DELAYS = [1, 5, 10, 15].map(minutes => minutes * 60_000);
 export type Exporter24LookupRetry = { username: string; attempts: number; nextAt: number | null };
 
+export function rateLimitDeadline(headers: Record<string, string>, now = Date.now()) {
+  const retry = headers['retry-after']?.trim();
+  const after = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1000 : Date.parse(retry || '');
+  const reset = Number(headers['x-rate-limit-reset']) * 1000;
+  return Math.max(now + 900_000, ...[after, reset].filter(t => Number.isSafeInteger(t) && t <= 8.64e15));
+}
+
 /** 同一位候选人连续失败时延后处理，直到四次延迟重试都用完。 */
-export function nextExporter24LookupRetry(username: string, previous?: Exporter24LookupRetry, now = Date.now()): Exporter24LookupRetry {
+export function nextExporter24LookupRetry(username: string, previous?: Exporter24LookupRetry, now = Date.now(), error?: ExporterTransientError): Exporter24LookupRetry {
   const attempts = (previous?.username === username ? previous.attempts : 0) + 1;
   const delay = EXPORTER24_LOOKUP_DELAYS[attempts - 1];
-  return { username, attempts, nextAt: delay ? now + delay : null };
+  const limited = error?.status === 429 || /429|rate.?limit|too many requests|限流|速率受限/i.test(error?.message ?? '');
+  const deadline = limited ? Math.max(now + 900_000, error?.retryAt ?? 0) : 0;
+  return { username, attempts, nextAt: delay ? Math.max(now + delay, deadline) : null };
 }
 
 /** exporter 故障与 X 熔断分开记录；等待期与次数跨进程、重启保留。 */
@@ -83,7 +92,8 @@ export class ExporterRetryExhaustedError extends ExporterError {
 /** 调用方确认可退避的扩展错误不依赖报错文案判断。 */
 export class ExporterTransientError extends Error {
   readonly status?: number;
-  constructor(message: string, cause?: unknown, status?: number) { super(message, { cause }); this.name = 'ExporterTransientError'; this.status = status; }
+  readonly retryAt?: number;
+  constructor(message: string, cause?: unknown, status?: number, retryAt?: number) { super(message, { cause }); this.name = 'ExporterTransientError'; this.status = status; this.retryAt = retryAt; }
 }
 
 /** 只对可识别的限流和暂时错误重试，登录、认证、额度及身份异常交人工检查。 */
@@ -92,4 +102,24 @@ export function isRetryableExporterError(error: any): boolean {
   const message = String(error?.message || '');
   if (/登录|login|sign.?in|额度|quota|credit|captcha|验证|权限|unauthori[sz]ed|forbidden|身份不匹配|版本不支持/i.test(message)) return false;
   return error?.status === 429 || error?.status >= 500 || ['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN'].includes(error?.code) || /429|rate.?limit|too many|try again|限流|速率受限|超时|timeout|timed out|未完成本批|未返回关注\/粉丝数/i.test(message);
+}
+
+export function isResultCardTimeout(error: unknown) {
+  return error instanceof Error && error.name === 'TimeoutError' && !('status' in error)
+    && /^locator\.waitFor: Timeout/.test(error.message);
+}
+
+/** 仅恢复最近一轮同账号、同博主、同筛选选项的只读补查。 */
+export function resumableExporterLookup(db: DatabaseSync, account: string, blogger: string, language: string | undefined, evaluate: boolean) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get()) return;
+  const row = db.prepare(`SELECT id,status,stage,state FROM runs
+    WHERE json_valid(state) AND json_extract(state,'$.followAccountId')=?
+      AND json_extract(state,'$.phase')='replies' AND json_extract(state,'$.singlePost')=0
+    ORDER BY updated_at DESC, rowid DESC LIMIT 1`).get(account);
+  if (!row || row.status !== 'failed' || row.stage !== 'qualify') return;
+  const saved = JSON.parse(String(row.state));
+  if (saved.version !== 5 || saved.blogger?.toLowerCase() !== blogger.toLowerCase() ||
+      saved.options?.language !== (language ?? null) || saved.options?.evaluate !== evaluate ||
+      !saved.exporterLookupRetry?.username || !saved.exporterLookupRetry.attempts) return;
+  return String(row.id);
 }

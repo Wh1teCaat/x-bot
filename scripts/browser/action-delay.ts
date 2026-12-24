@@ -4,10 +4,10 @@ import { setTimeout } from 'node:timers/promises';
 type PageTimer = { waitForTimeout(delayMs: number): Promise<unknown> };
 
 /** 在一次浏览器操作前随机等待，默认上限为 1000 毫秒。 */
-export async function actionDelay(page?: PageTimer, random = Math.random, maxDelayMs = 1000) {
+export async function actionDelay(page?: PageTimer, random = Math.random, maxDelayMs = 1000, signal?: AbortSignal) {
   const delay = Math.floor(random() * (maxDelayMs + 1));
-  if (page) await page.waitForTimeout(delay);
-  else await setTimeout(delay);
+  if (page && !signal) await page.waitForTimeout(delay);
+  else await setTimeout(delay, undefined, { signal });
 }
 
 /** 为每一次导航、输入、点击或标签页操作单独随机等待。 */

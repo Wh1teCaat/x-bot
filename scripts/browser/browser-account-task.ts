@@ -1,3 +1,4 @@
+import { checkXVerification } from '../browser/x-verification.ts';
 import type { Page } from 'playwright';
 import { connectTestingBrowser } from './browser-connection.ts';
 import { getTaskPage } from './task-pages.ts';
@@ -33,8 +34,11 @@ export async function openBrowserAccountTask(accountId: string, role: 'main' | '
 }
 
 export async function assertBrowserOwner(page: Page, username: string) {
+  checkXVerification(page.url());
   const href = await readBrowserAccountPath(page);
-  if (!href && await isXLogoOnly(page)) throw new XPageLogoTimeout();
+  checkXVerification(page.url());
+  if (!href && !await isXLogoOnly(page)) throw new Error('任务页无法确认登录身份，请检查比特浏览器页面');
+  if (!href) throw new XPageLogoTimeout();
   if (href?.toLowerCase() !== `/${username.toLowerCase()}`) throw new Error('任务页登录账号不一致');
 }
 

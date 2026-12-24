@@ -27,7 +27,7 @@ import { CommentCratePermissionRequired, ensureCommentCratePermission } from '..
 import { accountIdFromCookie } from '../browser/cookie-import.ts';
 import { checkBrowserAccount, checkBrowserAccountSuspension, requireActiveAccount } from '../account/account-status.ts';
 import { sharedBrowserPort } from '../browser/shared-browser.ts';
-import { isXLogoOnly } from '../browser/x-page-logo.ts';
+import { gotoXPage, isXLogoOnly } from '../browser/x-page-logo.ts';
 import { openXPorter } from '../browser/xporter.ts';
 import { actionDelay, pageAction } from '../browser/action-delay.ts';
 
@@ -248,7 +248,7 @@ try {
     telemetry.stage('验证 X 浏览器登录');
     await pageCircuit.verifyStartup(async () => {
       await actionDelay(page);
-      const response = await page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+      const response = await gotoXPage(page, 'https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30_000 });
       await checkBrowserAccountSuspension(page, accountId, username);
       if (!response?.ok()) throw new Error(`X 首页加载失败（HTTP ${response?.status() ?? '未知'}）`);
       const href = await readBrowserAccountPath(page);

@@ -717,7 +717,17 @@ test("cookie-only accounts can start from the console without an OAuth app", asy
     const apiAccounts = await (await fetch(base + "/api/accounts", { headers: header })).json() as any;
     assert.deepEqual(apiAccounts.accounts, []);
     assert.equal((await fetch(base + "/api/accounts/42/me", { headers: header })).status, 404);
+    const uidStatus = `${base}/api/accounts/42/browser-status`;
+    assert.equal((await fetch(uidStatus)).status, 403);
+    assert.equal((await fetch(`${base}/api/accounts/43/browser-status`, { headers: header })).status, 404);
+    const status = await (await fetch(uidStatus, { headers: header })).json() as any;
+    assert.deepEqual(status.user, { id: '42', name: '42', username: '' });
+    assert.equal(status.hasCookie, true);
+    assert.equal(status.hasXChatPin, false);
     assert.equal((await request("/api/accounts/42/xchat-pin", { pin: "0042" })).status, 200);
+    const updatedStatus = await (await fetch(uidStatus, { headers: header })).json() as any;
+    assert.equal(updatedStatus.hasXChatPin, true);
+    assert.equal(JSON.stringify(updatedStatus).includes('0042'), false);
     assert.equal((await request("/api/console/42/start", { confirm: true })).status, 202);
 
     const logPath = join(dir, "console-loops", "42.log");
@@ -725,11 +735,11 @@ test("cookie-only accounts can start from the console without an OAuth app", asy
     let log = "";
     while (Date.now() < deadline) {
       log = readFileSync(logPath, "utf8");
-      if (log.includes("未安装 Playwright Chromium")) break;
+      if (log.includes("无法连接比特浏览器本地 API")) break;
       await delay(50);
     }
-    assert.match(log, /未安装 Playwright Chromium/);
-    assert.doesNotMatch(log, /比特|未找到已授权账号/);
+    assert.match(log, /无法连接比特浏览器本地 API/);
+    assert.doesNotMatch(log, /未安装 Playwright Chromium|未找到已授权账号/);
     await request("/api/console/42/stop", {});
   } finally {
     child.kill();

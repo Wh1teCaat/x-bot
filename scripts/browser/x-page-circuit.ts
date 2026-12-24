@@ -17,6 +17,7 @@ export class XPageCircuit {
   private failures = 0;
   private context?: BrowserContext;
   private listener?: (response: Response) => void;
+  private loginFailure?: 403 | 429;
   private scope: string;
   constructor(scope: string, path = '.data/loop.sqlite') {
     this.scope = scope;
@@ -36,9 +37,11 @@ export class XPageCircuit {
       try {
         const operation = xTaskResponse(response, page, task);
         if (!operation) return;
-        if (response.status() === 429) this.resilience.open(this.scope, `X 页面返回 HTTP 429（${operation}）`);
-        else if (response.status() >= 500) { if (++this.failures >= 3) this.resilience.open(this.scope, 'X 页面请求连续出现服务端错误'); }
-        else if (response.status() < 400) this.failures = 0;
+        const status = response.status();
+        if (task === 'login' && (status === 429 || status === 403 && operation === 'document')) this.loginFailure = status;
+        if (status === 429) this.recordPageLimit(`X 页面返回 HTTP 429（${operation}）`);
+        else if (status >= 500) { if (++this.failures >= 3) this.resilience.open(this.scope, 'X 页面请求连续出现服务端错误'); }
+        else if (status < 400) this.failures = 0;
       } catch { /* 与页面状态无关的请求忽略 */ }
     };
     this.context.on('response', this.listener);
@@ -48,6 +51,7 @@ export class XPageCircuit {
     this.context = undefined;
     this.listener = undefined;
     this.failures = 0;
+    this.loginFailure = undefined;
   }
   private blockedCircuit() {
     return this.db.prepare("SELECT state, reason, updated_at FROM circuits WHERE scope=? AND state IN ('open','half_open')").get(this.scope) as CircuitRecord | undefined;
@@ -71,6 +75,18 @@ export class XPageCircuit {
     return circuit;
   }
   recordPageLimit(reason = 'X 页面显示速率限制') { this.resilience.open(this.scope, reason); }
+
+  private async verifyLoginPage(verify: () => Promise<void>) {
+    try { await verify(); }
+    catch (error) {
+      if (this.loginFailure === 429) this.checkStartup();
+      if (this.loginFailure === 403 && error instanceof Error && /ERR_HTTP_RESPONSE_CODE_FAILURE|HTTP 403/.test(error.message)) {
+        throw new Error('X 拒绝了首页请求（HTTP 403），请在 X 浏览器检查账号访问状态', { cause: error });
+      }
+      throw error;
+    }
+  }
+
   /** 允许唯一的只读首页检查探测已到期的熔断，成功后恢复页面操作。 */
   async verifyStartup(verify: () => Promise<void>, onProbe: () => void = () => {}) {
     const token = randomUUID();
@@ -87,13 +103,14 @@ export class XPageCircuit {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
 
     if (!circuit) {
-      await verify();
+      await this.verifyLoginPage(verify);
+      if (this.loginFailure === 429) this.checkStartup();
       this.guard();
       return;
     }
     try {
       onProbe();
-      await verify();
+      await this.verifyLoginPage(verify);
       const result = this.db.prepare(`UPDATE circuits SET state='closed',updated_at=?
         WHERE scope=? AND state=? AND updated_at=? AND reason IS ?
         AND EXISTS (SELECT 1 FROM cooldown_probes WHERE scope=circuits.scope AND token=? AND lease_until>? AND invalidated=0)`)
