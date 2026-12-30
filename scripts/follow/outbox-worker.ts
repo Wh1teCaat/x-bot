@@ -9,6 +9,7 @@ import { assertBrowserOwner, openBrowserAccountTask } from '../browser/browser-a
 import { checkBrowserAccountSuspension, requireActiveAccount } from '../account/account-status.ts';
 import { runHumanWarmup } from '../browser/llm/browser-agent.ts';
 import { XPageCircuit } from '../browser/x-page-circuit.ts';
+import { XPageLogoTimeout } from '../browser/x-page-logo.ts';
 import { xPageScope } from '../browser/x-page-scope.ts';
 import { runGuardedBrowserFollowBatch } from './browser-follow.ts';
 import { FOLLOW_BATCH_INTERVAL_MS, FOLLOW_BATCH_SIZE, FollowOutbox, type OutboxItem } from '../../src/follow-outbox.ts';
@@ -40,8 +41,32 @@ async function browserBatch(items: OutboxItem[]) {
   const circuit = new XPageCircuit(xPageScope(account));
   let task: Awaited<ReturnType<typeof openBrowserAccountTask>> | undefined;
   try {
-    circuit.guard();
-    task = await openBrowserAccountTask(account, 'follow', controller.signal);
+    if (circuit.isBlocked()) {
+      circuit.checkStartup();
+      telemetry.stage('执行限流恢复探测');
+      task = await openBrowserAccountTask(account, 'follow', controller.signal);
+      circuit.attach(task.page, 'login');
+      try {
+        await circuit.verifyStartup(async () => {
+          const response = await task!.page.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 30_000 });
+          if (!response?.ok()) throw new Error(`X 首页加载失败（HTTP ${response?.status() ?? '未知'}）`);
+          try { await assertBrowserOwner(task!.page, task!.username); }
+          catch (error) {
+            if (error instanceof XPageLogoTimeout) circuit.recordPageLimit(error.message);
+            throw error;
+          }
+          if (await task!.page.getByText(/sorry, you are rate limited|速率受限|请求过于频繁/i).first().isVisible().catch(() => false)) {
+            circuit.recordPageLimit('X 页面显示速率限制');
+            throw new Error('X 页面显示速率限制');
+          }
+        }, () => console.log('本地 X 页面熔断冷却已到期，关注任务执行只读首页探测恢复。'));
+        console.log('X 页面恢复探测通过，已解除本地熔断。');
+      } finally {
+        circuit.detach();
+      }
+    } else {
+      task = await openBrowserAccountTask(account, 'follow', controller.signal);
+    }
     const warmupProbability = Number(process.env.LLM_BROWSER_WARMUP_PROBABILITY ?? 0);
     if (Number.isFinite(warmupProbability) && warmupProbability > 0 && Math.random() * 100 < warmupProbability) {
       telemetry.stage('执行拟人浏览稀释');

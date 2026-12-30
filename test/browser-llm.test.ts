@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import type { Page } from 'playwright';
 import { validateConfig } from '../src/runtime-config.ts';
-import { clickBrowserElement } from '../scripts/browser/browser-interaction.ts';
+import { clickBrowserElement, scrollBrowserPage } from '../scripts/browser/browser-interaction.ts';
 import { detectHardBlock, formatPageSnapshot, type PageSnapshot } from '../scripts/browser/llm/page-snapshot.ts';
 import { executeGuardedAction, validateXPath } from '../scripts/browser/llm/guarded-actions.ts';
 import { parseLlmAction, runLlmBrowserLoop, type LlmClientLike } from '../scripts/browser/llm/llm-driver.ts';
@@ -289,6 +289,21 @@ test('foreground scroll uses signed variable-size wheel segments and reports act
   assert.equal(root.scrollTop, 440);
   assert.deepEqual(domScroll, []);
   assert.match(result.summary, /向上滚动 360px/);
+});
+
+test('shared click and scroll gracefully fall back when the tab moves to background mid-action', async () => {
+  const clickEnv = interactionPage({ nativeButton: true });
+  clickEnv.state.onMove = async () => { clickEnv.state.hidden = true; };
+  await clickBrowserElement(clickEnv.page, clickEnv.page.locator('button'));
+  assert.deepEqual(clickEnv.keys, ['Enter']);
+
+  const scrollEnv = interactionPage({ top: 0 });
+  scrollEnv.state.onMove = async () => { scrollEnv.state.hidden = true; };
+  const scrolled = await scrollBrowserPage(scrollEnv.page, 300, { random: () => 0.5 });
+  assert.equal(scrolled.moved, 300);
+  assert.equal(scrollEnv.root.scrollTop, 300);
+  assert.deepEqual(scrollEnv.wheel, []);
+  assert.ok(scrollEnv.domScroll.length >= 4);
 });
 
 test('guarded typing preserves graphemes and stops if the field loses focus', async () => {

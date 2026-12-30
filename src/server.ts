@@ -446,11 +446,14 @@ async function usableAccount(id: string): Promise<Account> {
 const page = readFileSync(new URL("./index.html", import.meta.url), "utf8");
 const consolePage = readFileSync(new URL("./console.html", import.meta.url), "utf8");
 const consoleLoops = new Map<string, ReturnType<typeof spawn> | null>();
+const verifyingAccounts = new Map<string, { child: ReturnType<typeof spawn> | null; cancelled: boolean }>();
 const deletingAccounts = new Set<string>();
 async function launchConsoleLoop(id: string, target = "") {
   const account = accountStore.getByUuid(id);
   if (account?.invalid) throw new AccountSuspendedError();
   if (!account) throw new HttpError(404, "未找到账号");
+  if (verifyingAccounts.has(id))
+    throw new HttpError(409, "该账号正在进行安全验证，关闭验证窗口后将自动恢复运行");
   if (consoleLoops.has(id) || readConsole(dataDir, [account]).accounts.some(a => a.status === "running"))
     throw new HttpError(409, "该账号已有任务运行，请勿重复启动");
   if (!hasAccountCookie(id)) throw new HttpError(409, "请先在账号设置导入 Cookie");
@@ -477,25 +480,103 @@ async function launchConsoleLoop(id: string, target = "") {
   } finally { if (fd !== undefined) closeSync(fd); }
 }
 
-async function stopConsoleLoop(id: string): Promise<number> {
+async function stopConsoleLoop(id: string, includeVerify = true): Promise<number> {
   const pids = new Set<number>();
   const child = consoleLoops.get(id);
   if (child?.pid) pids.add(child.pid);
+  if (includeVerify) {
+    const verify = verifyingAccounts.get(id);
+    if (verify) {
+      verify.cancelled = true;
+      if (verify.child?.pid) pids.add(verify.child.pid);
+    }
+  }
   // 服务重启后仍可停止此前启动的 flow；只信任本地记录并复核实际命令。
   const runtimePath = join(dataDir, 'runtime.sqlite');
   if (existsSync(runtimePath)) {
     const db = new DatabaseSync(runtimePath, { readOnly: true });
     try {
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_sessions'").get()) {
-        for (const row of db.prepare("SELECT pid FROM runtime_sessions WHERE account=? AND worker='flow' AND ended_at IS NULL").all(id)) pids.add(Number(row.pid));
+        const sql = includeVerify
+          ? "SELECT pid FROM runtime_sessions WHERE account=? AND worker IN ('flow','verify') AND ended_at IS NULL"
+          : "SELECT pid FROM runtime_sessions WHERE account=? AND worker='flow' AND ended_at IS NULL";
+        for (const row of db.prepare(sql).all(id)) pids.add(Number(row.pid));
       }
     } finally { db.close(); }
   }
   if (!pids.size) return 0;
-  const roots = processSnapshot().filter(row => pids.has(row.pid) &&
-    new RegExp('(?:^|[/\\s])scripts/loop/flow\\.ts\\s+' + id + '(?:\\s|$)').test(row.command));
+  const matcher = includeVerify
+    ? new RegExp('(?:^|[/\\s])scripts/loop/(?:flow\\.ts\\s+' + id + '|bitbrowser-login-and-run\\.ts\\s+' + id + '\\s+--verify-only)(?:\\s|$)')
+    : new RegExp('(?:^|[/\\s])scripts/loop/flow\\.ts\\s+' + id + '(?:\\s|$)');
+  const roots = processSnapshot().filter(row => pids.has(row.pid) && matcher.test(row.command));
   await Promise.all(roots.map(row => stopProcessTree(row.pid, true, { rootGraceMs: 50_000 })));
   return roots.length;
+}
+
+async function openVerificationWindow(id: string) {
+  const account = accountStore.getByUuid(id);
+  if (account?.invalid) throw new AccountSuspendedError();
+  if (!account) throw new HttpError(404, "未找到账号");
+  if (!hasAccountCookie(id)) throw new HttpError(409, "请先在账号设置导入 Cookie");
+  if (verifyingAccounts.has(id)) throw new HttpError(409, "该账号的安全验证窗口已打开，请完成验证后关闭窗口");
+  const entry = { child: null as ReturnType<typeof spawn> | null, cancelled: false };
+  verifyingAccounts.set(id, entry);
+  let fd: number | undefined;
+  try {
+    await stopConsoleLoop(id, false);
+    if (entry.cancelled) throw new HttpError(409, "安全验证已取消");
+    const dir = join(dataDir, "console-loops");
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fd = openSync(join(dir, id + ".log"), "a", 0o600);
+    const child = spawn(process.execPath, ["scripts/loop/bitbrowser-login-and-run.ts", id, "--verify-only"], {
+      cwd: process.cwd(), detached: true, stdio: ["ignore", fd, fd, "ipc"],
+    });
+    entry.child = child;
+    await new Promise<void>((resolveReady, rejectReady) => {
+      const timer = setTimeout(() => rejectReady(new Error("打开安全验证窗口超时，请检查比特浏览器状态")), 60_000);
+      const cleanup = () => {
+        clearTimeout(timer);
+        child.off("message", onMessage);
+        child.off("error", onError);
+        child.off("exit", onExit);
+      };
+      const onMessage = (message: unknown) => {
+        if (message && typeof message === "object" && (message as { verifyReady?: unknown }).verifyReady === true) {
+          cleanup();
+          resolveReady();
+        }
+      };
+      const onError = (error: Error) => { cleanup(); rejectReady(error); };
+      const onExit = (code: number | null) => {
+        cleanup();
+        rejectReady(new Error(`安全验证窗口启动失败（退出码 ${code ?? 1}），请查看执行日志`));
+      };
+      child.on("message", onMessage);
+      child.once("error", onError);
+      child.once("exit", onExit);
+    });
+    child.unref();
+    child.once("exit", code => {
+      const current = verifyingAccounts.get(id);
+      if (current === entry) verifyingAccounts.delete(id);
+      if (entry.cancelled || code !== 0) return;
+      setTimeout(() => {
+        const latest = accountStore.getByUuid(id);
+        if (!latest || latest.invalid || verifyingAccounts.has(id) || deletingAccounts.has(id)) return;
+        void launchConsoleLoop(id).catch(error => {
+          console.error(`安全验证完成后自动恢复 @${latest.username} 失败：${error instanceof Error ? error.message : String(error)}`);
+        });
+      }, 1500).unref();
+    });
+    return { pid: child.pid, message: "已打开安全验证窗口，请在比特浏览器完成验证后手动关闭窗口，关闭后将自动恢复运行" };
+  } catch (error) {
+    if (verifyingAccounts.get(id) === entry) verifyingAccounts.delete(id);
+    if (entry.child?.pid && entry.child.exitCode === null) {
+      void stopProcessTree(entry.child.pid, true, { rootGraceMs: 10_000 }).catch(() => {});
+    }
+    if (error instanceof HttpError) throw error;
+    throw new HttpError(502, "无法打开安全验证窗口：" + (error instanceof Error ? error.message : String(error)));
+  } finally { if (fd !== undefined) closeSync(fd); }
 }
 
 function registeredByUsername(username: string) {
@@ -829,6 +910,15 @@ const server = createServer(async (req, res) => {
       if (!accountStore.getByUuid(id)) throw new HttpError(404, "未找到账号");
       const stopped = await stopConsoleLoop(id);
       json(res, 200, { message: stopped ? "账号任务已停止，队列和断点已保留" : "账号没有可停止的长 loop", stopped });
+      return;
+    }
+
+    const verifyLoopMatch = url.pathname.match(/^\/api\/console\/(\d{1,19})\/verify$/);
+    if (req.method === "POST" && verifyLoopMatch) {
+      if (req.headers.origin !== origin || req.headers["x-local-request"] !== "1")
+        throw new HttpError(403, "Invalid local request");
+      const id = verifyLoopMatch[1];
+      json(res, 200, await openVerificationWindow(id));
       return;
     }
 

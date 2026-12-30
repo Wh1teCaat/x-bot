@@ -266,3 +266,57 @@ test('console phases keep failures, unknown durations and live elapsed time', ()
   assert.equal(interrupted[0].status, 'interrupted');
   assert.equal(interrupted[0].durationMs, null, '中断步骤不推算耗时');
 });
+
+test('needsVerification toggles on verification stage/logs and clears once verification completes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'xbot-console-verify-'));
+  let now = 5_000_000;
+  try {
+    const accounts = [{ uuid: '1', username: 'alice' }];
+    const flow = new RuntimeMonitor(join(dir, 'runtime.sqlite'), '1', 'flow', () => now);
+    const activity = new RuntimeMonitor(join(dir, 'runtime.sqlite'), '1', 'activity', () => now);
+    flow.stage('等待定时任务', 'waiting');
+    activity.stage('监听网页登录通知与聊天 WebSocket', 'running');
+    let snap = readConsole(dir, accounts, { now, alive: () => true });
+    assert.equal(snap.accounts[0].needsVerification, false);
+    assert.equal(snap.accounts[0].verifying, false);
+    assert.equal(snap.accounts[0].displayStatus, 'running');
+
+    now += 1000;
+    activity.stage('X 要求安全验证，请在比特浏览器完成验证后恢复任务', 'waiting');
+    activity.log('warn', 'X 要求安全验证，请在比特浏览器完成验证后恢复任务');
+    snap = readConsole(dir, accounts, { now, alive: () => true });
+    assert.equal(snap.accounts[0].needsVerification, true);
+    assert.equal(snap.accounts[0].verifying, false);
+    assert.equal(snap.accounts[0].displayStatus, 'verification');
+    assert.equal(snap.accounts[0].light, 'waiting');
+
+    now += 1000;
+    flow.close('stopped');
+    activity.close('stopped');
+    const failedVerify = new RuntimeMonitor(join(dir, 'runtime.sqlite'), '1', 'verify', () => now);
+    failedVerify.stage('打开安全验证窗口', 'running');
+    failedVerify.log('error', '比特浏览器打开窗口失败');
+    failedVerify.close('failed');
+    snap = readConsole(dir, accounts, { now: now + 100, alive: () => true });
+    assert.equal(snap.accounts[0].needsVerification, true, '打开验证窗口失败后仍保留安全验证按钮以便重试');
+
+    now += 1000;
+    const verify = new RuntimeMonitor(join(dir, 'runtime.sqlite'), '1', 'verify', () => now);
+    verify.stage('等待人工完成安全验证，完成后请关闭验证窗口', 'waiting');
+    snap = readConsole(dir, accounts, { now, alive: () => true });
+    assert.equal(snap.accounts[0].verifying, true);
+    assert.equal(snap.accounts[0].needsVerification, false);
+    assert.equal(snap.accounts[0].displayStatus, 'verifying');
+
+    now += 1000;
+    verify.log('info', '安全验证窗口已关闭，准备自动恢复任务。');
+    verify.close('completed');
+    const restarted = new RuntimeMonitor(join(dir, 'runtime.sqlite'), '1', 'flow', () => now + 500);
+    restarted.stage('等待定时任务', 'waiting');
+    snap = readConsole(dir, accounts, { now: now + 500, alive: () => true });
+    assert.equal(snap.accounts[0].verifying, false);
+    assert.equal(snap.accounts[0].needsVerification, false);
+    assert.equal(snap.accounts[0].displayStatus, 'running');
+    restarted.close('stopped');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

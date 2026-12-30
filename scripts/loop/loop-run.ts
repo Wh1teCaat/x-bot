@@ -49,6 +49,7 @@ db = new DatabaseSync('.data/loop.sqlite');
 // 控制台、flow 定时器和本进程会并发读写同一份状态库；必须等待而不是立即报 database is locked。
 db.exec('PRAGMA busy_timeout=10000');
 db.exec(`CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, stage TEXT NOT NULL, state TEXT NOT NULL, error TEXT, pid INTEGER, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS runs_updated_at ON runs(updated_at DESC);
 CREATE TABLE IF NOT EXISTS posts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evaluated_users(username TEXT PRIMARY KEY, run_id TEXT NOT NULL);`);
 const resilience = new ResilienceStore(db);
@@ -519,7 +520,7 @@ try {
     const hasModelPool = state.phase === 'replies' && options.evaluate && qualifiedCandidates.length > 0;
     stage = hasModelPool ? 'evaluate' : 'follow';
     persist('running');
-    console.log(`固定规则（关注和粉丝均大于 50、相差不超过 ${MAX_FOLLOW_RATIO} 倍）[${state.phase === 'followers' ? '粉丝' : '回复'}] 入选 ${qualifiedDirect.length + qualifiedCandidates.length} 人，排除 ${rejected.length} 人。`);
+    console.log(`固定规则（关注和粉丝均大于 50、关注大于粉丝且不超过 ${MAX_FOLLOW_RATIO} 倍）[${state.phase === 'followers' ? '粉丝' : '回复'}] 入选 ${qualifiedDirect.length + qualifiedCandidates.length} 人，排除 ${rejected.length} 人。`);
   }
   if (stage === 'evaluate') {
     const pool = state.qualify.qualifiedCandidates;

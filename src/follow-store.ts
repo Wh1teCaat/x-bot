@@ -34,6 +34,7 @@ export class FollowStore {
       event_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, target_id TEXT NOT NULL,
       occurred_at TEXT, received_at TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS inbound_follows_account_target ON inbound_follows(account_id, target_id);
     CREATE TABLE IF NOT EXISTS follow_attempts (
       id INTEGER PRIMARY KEY, account_id TEXT NOT NULL, target_id TEXT NOT NULL,
       attempted_at INTEGER NOT NULL

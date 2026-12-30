@@ -162,22 +162,34 @@ export function clickBrowserElement(page: Page, locator: Locator, options: Commi
     const samples = sampleClickPoints(options.random);
     const initial = await readClickTarget(locator, samples, timeout, undefined, rejectBackground);
 
-    // 后台仅对原生可键盘激活的目标预先选择 Enter，其余仍保留单次 Locator 点击。
-    if (initial.hidden) {
+    const backgroundClick = async (position: Point) => {
       await check(options);
-      const current = await readClickTarget(locator, [], timeout, initial.position, rejectBackground);
+      const current = await readClickTarget(locator, [], timeout, position, rejectBackground);
       const hold = inputHold(options.random);
       if (current.enterActivates) await commit(options, () => locator.press('Enter', { timeout, delay: hold }));
       else await commit(options, () => locator.click({ position: current.position, timeout, delay: hold }));
+    };
+
+    // 后台仅对原生可键盘激活的目标预先选择 Enter，其余仍保留单次 Locator 点击。
+    if (initial.hidden) {
+      await backgroundClick(initial.position);
       return;
     }
 
     options.signal?.throwIfAborted();
     await locator.click({ position: initial.position, trial: true, timeout: Math.min(timeout, 2500) });
-    const target = await readClickTarget(locator, [], timeout, initial.position, true);
+    const target = await readClickTarget(locator, [], timeout, initial.position, rejectBackground);
+    if (target.hidden) {
+      await backgroundClick(initial.position);
+      return;
+    }
     await movePointer({ ...options, page }, target.point, target.viewport);
     await check(options);
-    const live = await readClickTarget(locator, [], timeout, initial.position, true);
+    const live = await readClickTarget(locator, [], timeout, initial.position, rejectBackground);
+    if (live.hidden) {
+      await backgroundClick(initial.position);
+      return;
+    }
     if (Math.hypot(live.point.x - target.point.x, live.point.y - target.point.y) > 1) {
       throw new Error('鼠标移动后点击目标已移位');
     }
@@ -269,26 +281,28 @@ async function scrollPage(ctx: InteractionContext, requested: number | { viewpor
     const distance = Math.sign(delta) * Math.min(Math.abs(delta), Math.max(0, Math.round(available)));
     if (distance === 0) return { moved: 0, atEdge: true };
 
-    if (!start.hidden) await movePointer(ctx, start.point, start.viewport);
+    let useDom = start.hidden;
+    if (!useDom) await movePointer(ctx, start.point, start.viewport);
     for (const step of scrollSegments(distance, random)) {
       await check(ctx);
-      await surface.evaluate(({ element, point }, { step, useDom }) => {
+      const scrolledByDom = await surface.evaluate(({ element, point }, { step, useDom }) => {
         if (!element.isConnected) throw new Error('滚动区域已移除');
-        if (useDom) {
+        if (useDom || document.hidden) {
           element.scrollBy({ top: step, behavior: 'instant' });
-          return;
+          return true;
         }
-        if (document.hidden) throw new Error('滚动时标签页已切到后台，停止追加滚轮输入');
         if (!element.contains(document.elementFromPoint(point.x, point.y))) throw new Error('滚动区域被遮挡');
-      }, { step, useDom: start.hidden });
-      if (!start.hidden) await sendPointerInput(ctx, () => ctx.page.mouse.wheel(0, step));
+        return false;
+      }, { step, useDom });
+      if (scrolledByDom) useDom = true;
+      else await sendPointerInput(ctx, () => ctx.page.mouse.wheel(0, step));
       await pause(ctx, 22 + Math.floor(random() * 27));
     }
 
     let moved = 0;
     for (let check = 0; check < 4; check++) {
       moved = Math.round(await surface.evaluate(({ element }) => element.scrollTop) - start.top);
-      if (start.hidden || moved * Math.sign(delta) >= Math.abs(distance) - 1 || check === 3) break;
+      if (useDom || moved * Math.sign(delta) >= Math.abs(distance) - 1 || check === 3) break;
       await pause(ctx, 60);
     }
     return { moved, atEdge: Math.abs(distance) < Math.abs(delta) };

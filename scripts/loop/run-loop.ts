@@ -25,7 +25,8 @@ catch (error) { console.error(`参数错误：${error.message}`); process.exit(1
 await mkdir('.data/loop-runs', { recursive: true });
 const db = new DatabaseSync('.data/loop.sqlite');
 db.exec('PRAGMA busy_timeout=10000');
-db.exec('CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, stage TEXT NOT NULL, state TEXT NOT NULL, error TEXT, pid INTEGER, updated_at TEXT NOT NULL)');
+db.exec(`CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, status TEXT NOT NULL, stage TEXT NOT NULL, state TEXT NOT NULL, error TEXT, pid INTEGER, updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS runs_updated_at ON runs(updated_at DESC);`);
 new ResilienceStore(db);
 const runId = args.resumeId || randomUUID();
 const saved = args.resumeId ? db.prepare('SELECT state FROM runs WHERE id=?').get(runId) : undefined;

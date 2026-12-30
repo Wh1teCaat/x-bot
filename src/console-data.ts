@@ -15,6 +15,11 @@ function sessionStatus(session: any, now: number, alive: (pid: number) => boolea
   return now - session.updated_at <= 45000 && alive(session.pid) ? 'running' : 'interrupted';
 }
 const exitStatuses = new Set(['stopped', 'completed', 'failed', 'suspended']);
+const verificationPattern = /安全验证|x_verification/i;
+const verificationClearedPattern = /安全验证窗口已关闭|粉丝对账完成|：已关注|比特浏览器检查通过/;
+export function isVerificationMessage(value: unknown): boolean {
+  return typeof value === 'string' && verificationPattern.test(value);
+}
 function stageNeedsRecovery(session: { worker: string; stage: string | null; stageStatus: string | null }) {
   return session.stageStatus === 'recovering' || (session.worker === 'activity' &&
     (session.stage?.startsWith('准备') || session.stageStatus === 'waiting' && session.stage !== '监听关注与回关事件')) ||
@@ -75,7 +80,14 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
   const connect = (name: string) => { const db = open(join(dataDir, name)); if (db) { dbs.push(db); db.exec('PRAGMA busy_timeout=1000'); } return db; };
   try {
     const runtime = connect('runtime.sqlite'), follows = connect('following.sqlite'), loop = connect('loop.sqlite');
-    const allRuns = table(loop, 'runs') ? loop!.prepare('SELECT id,status,stage,state,pid,updated_at FROM runs ORDER BY updated_at DESC LIMIT 1000').all() : [];
+    const allRuns = table(loop, 'runs')
+      ? loop!.prepare("SELECT id,status,stage,CASE WHEN json_valid(state) THEN json_extract(state,'$.followAccountId') END AS account_id,pid,updated_at FROM runs ORDER BY updated_at DESC LIMIT 1000").all()
+      : [];
+    const latestRunByAccount = new Map<string, any>();
+    for (const row of allRuns) {
+      const accountId = typeof row.account_id === 'string' ? row.account_id : '';
+      if (accountId && !latestRunByAccount.has(accountId)) latestRunByAccount.set(accountId, row);
+    }
     const pageCircuit = table(loop, 'circuits') ? loop!.prepare("SELECT state FROM circuits WHERE scope=? AND state IN ('open','half_open')") : null;
     const hasInbound = table(follows, 'inbound_follows');
     const hasSnapshot = table(follows, 'follower_snapshot');
@@ -98,6 +110,10 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
         AND EXISTS (SELECT 1 FROM inbound_follows i WHERE i.account_id=f.account_id AND i.target_id=f.target_id)` : undefined,
       snapshotMutual,
     );
+    const hasRuntimeLogs = table(runtime, 'runtime_logs');
+    const recentLogsStmt = hasRuntimeLogs
+      ? runtime!.prepare('SELECT level, message, created_at FROM runtime_logs WHERE account=? AND created_at>=? ORDER BY id DESC LIMIT 12')
+      : null;
     const result = accounts.filter(account => account.uuid && (!options.accountId || options.accountId === account.uuid)).map(account => {
       const id = account.uuid!;
       const count = (sql: string) => Number(follows!.prepare(sql).get(id)?.n ?? 0);
@@ -110,13 +126,14 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
         queued: table(follows, 'follow_outbox') ? count("SELECT count(*) n FROM follow_outbox WHERE account_id=? AND status='queued'") : 0,
         manual: table(follows, 'follow_outbox') ? count("SELECT count(*) n FROM follow_outbox WHERE account_id=? AND status='manual'") : 0,
       };
-      const sessions = table(runtime, 'runtime_sessions') ? runtime!.prepare(`SELECT s.*,p.name stage,p.started_at stage_started_at,p.status stage_status FROM runtime_sessions s
-        LEFT JOIN runtime_steps p ON p.id=(SELECT max(id) FROM runtime_steps WHERE session_id=s.id)
-        WHERE s.account=? ORDER BY (s.ended_at IS NULL AND s.updated_at>=?) DESC,s.started_at DESC LIMIT 40`).all(id, now - 45000).map((s: any) => ({
+      const sessions = table(runtime, 'runtime_sessions') ? runtime!.prepare(`SELECT s.*,p.name stage,p.started_at stage_started_at,p.status stage_status FROM (
+        SELECT * FROM runtime_sessions WHERE account=? ORDER BY (ended_at IS NULL AND updated_at>=?) DESC,started_at DESC LIMIT 40
+      ) s
+        LEFT JOIN runtime_steps p ON p.id=(SELECT max(id) FROM runtime_steps WHERE session_id=s.id)`).all(id, now - 45000).map((s: any) => ({
           id: s.id, worker: s.worker, status: sessionStatus(s, now, alive), startedAt: s.started_at, updatedAt: s.updated_at,
           endedAt: s.ended_at, stage: s.stage, stageStatus: s.stage_status, stageStartedAt: s.stage_started_at,
         })) : [];
-      const run = allRuns.find(row => { try { return JSON.parse(String(row.state)).followAccountId === id; } catch { return false; } });
+      const run = latestRunByAccount.get(id);
       const fallback = run ? { id: run.id, stage: stageLabels[String(run.stage)] || String(run.stage),
         status: run.status === 'running' ? (run.pid && alive(Number(run.pid)) ? 'running' : 'interrupted') : run.status,
         updatedAt: Date.parse(String(run.updated_at)) } : null;
@@ -129,6 +146,20 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
       const needsAttention = stats.manual > 0 || stats.uncertain > 0 || [...latestWorkers.values()].some(s => failed(s.status) || s.stageStatus === 'failed') || Boolean(fallback && failed(String(fallback.status)) && (!sessions.length || fallback.updatedAt >= Math.max(...sessions.map(s => s.startedAt))));
       const flow = latestWorkers.get('flow');
       const terminalFlow = flow && flow.status !== 'running' && flow.updatedAt >= Math.max(...sessions.map(s => s.startedAt)) ? flow : null;
+      const verifying = active.some(s => s.worker === 'verify');
+      const completedVerify = sessions.find(s => s.worker === 'verify' && s.status === 'completed');
+      const logSince = Math.max(flow?.status === 'running' ? flow.startedAt : 0, completedVerify?.endedAt ?? 0);
+      let recentVerificationLog = false;
+      if (!account.invalid && !verifying && recentLogsStmt) {
+        for (const row of recentLogsStmt.all(id, logSince) as Array<{ level: string; message: string }>) {
+          if (verificationClearedPattern.test(String(row.message))) break;
+          if ((row.level === 'warn' || row.level === 'error') && isVerificationMessage(row.message)) {
+            recentVerificationLog = true;
+            break;
+          }
+        }
+      }
+      const needsVerification = !account.invalid && !verifying && (active.some(s => isVerificationMessage(s.stage)) || recentVerificationLog);
       const status = active.length ? 'running' : fallback?.status === 'running' ? 'running' : terminalFlow?.status || sessions[0]?.status || fallback?.status || 'idle';
       const circuit = pageCircuit && /^\d{1,19}$/.test(id) ? pageCircuit.get(xPageScope(id))?.state : undefined;
       const exited = (terminalFlow ?? sessions[0])?.endedAt != null && exitStatuses.has(status);
@@ -139,7 +170,13 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
       const workerNeedsRecovery = [...latestWorkers.values()].some(s =>
         s.startedAt >= (flow?.startedAt ?? 0) && !(schedulerRunning && s.worker === 'loop') && (failed(s.status) || s.stageStatus === 'failed'));
       let light = 'idle', displayStatus = account.invalid ? 'suspended' : status;
-      if (exited && status === 'stopped') light = 'stopped';
+      if (verifying && !account.invalid) {
+        light = 'waiting';
+        displayStatus = 'verifying';
+      } else if (needsVerification && !account.invalid) {
+        light = 'waiting';
+        displayStatus = 'verification';
+      } else if (exited && status === 'stopped') light = 'stopped';
       else if ((coolingDown || probing) && !account.invalid) {
         light = 'waiting';
         displayStatus = probing ? 'probing' : 'cooldown';
@@ -148,7 +185,7 @@ export function readConsole(dataDir: string, accounts: Account[], options: { acc
         light = 'waiting';
         if (displayStatus === 'running') displayStatus = 'waiting';
       } else if (status === 'running') light = 'running';
-      return { id, username: account.username || id, name: account.name || account.username || id, authorized: Boolean(account.authenticated), canStart: !account.invalid && Boolean(options.hasCookie?.(id)), invalid: Boolean(account.invalid), status, displayStatus, light, needsAttention: Boolean(account.invalid) || needsAttention, stats, sessions, fallback, checkpoints, nextFollowAt };
+      return { id, username: account.username || id, name: account.name || account.username || id, authorized: Boolean(account.authenticated), canStart: !account.invalid && Boolean(options.hasCookie?.(id)), invalid: Boolean(account.invalid), needsVerification, verifying, status, displayStatus, light, needsAttention: Boolean(account.invalid) || needsVerification || needsAttention, stats, sessions, fallback, checkpoints, nextFollowAt };
     });
     let logs: any[] = [], steps: any[] = [];
     if (options.accountId && result.length && table(runtime, 'runtime_logs')) {

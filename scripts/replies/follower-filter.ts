@@ -1,4 +1,4 @@
-/** 关注数与粉丝数均须超过最低门槛，较大值最多是较小值的两倍。 */
+/** 关注数与粉丝数均须超过最低门槛，且关注数大于粉丝数、最多为粉丝数的两倍。 */
 export const MIN_FOLLOW_COUNT = 50;
 export const MAX_FOLLOW_RATIO = 2;
 
@@ -55,12 +55,19 @@ export function followerBalance(value: unknown): FollowerBalance {
       following,
       reason: `关注数和粉丝数都必须大于 ${MIN_FOLLOW_COUNT}`,
     };
-  if (Math.max(followers, following) > Math.min(followers, following) * MAX_FOLLOW_RATIO)
+  if (following <= followers)
     return {
       eligible: false,
       followers,
       following,
-      reason: `关注数与粉丝数相差超过 ${MAX_FOLLOW_RATIO} 倍`,
+      reason: "关注数必须大于粉丝数",
+    };
+  if (following > followers * MAX_FOLLOW_RATIO)
+    return {
+      eligible: false,
+      followers,
+      following,
+      reason: `关注数超过粉丝数的 ${MAX_FOLLOW_RATIO} 倍`,
     };
   return { eligible: true, followers, following };
 }

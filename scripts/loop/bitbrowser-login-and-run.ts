@@ -44,9 +44,11 @@ import { sharedBitBrowserPort, type SharedBrowserReady } from '../browser/shared
 const args = process.argv.slice(2), accountId = args[0];
 if (!/^\d{1,19}$/.test(accountId || '')) throw new Error('账号 ID 无效');
 const serve = args[1] === '--shared-window';
+const verifyOnly = args[1] === '--verify-only';
 const activityOnly = serve && args.includes('--activity-only');
 const sharedPort = sharedBitBrowserPort(accountId);
 if (serve && (sharedPort || !process.send || !process.connected)) throw new Error('共享窗口需要由账号主进程启动');
+if (verifyOnly && sharedPort) throw new Error('安全验证需要独立打开可见比特窗口');
 const followOnly = args[1] === '--outbox-follow';
 const followTargets = followOnly ? args.slice(2) : [];
 if (followOnly && (!followTargets.length || followTargets.length > FOLLOW_BATCH_SIZE || followTargets.some(id => !/^(?:\d{1,19}|@[a-z0-9_]{1,15})$/.test(id)))) throw new Error('关注队列目标无效');
@@ -54,8 +56,8 @@ if (args.includes('--follower-loop')) throw new Error('比特浏览器暂不支�
 const probeCollection = args.includes('--check-collection');
 const probeNextBatch = probeCollection && args.includes('--check-next-batch');
 const checkOnly = args.includes('--check-only') || probeCollection;
-const forwarded = args.slice(1).filter(arg => !['--check-only', '--check-collection', '--follower-profile', '--keep-browser'].includes(arg));
-const telemetry = monitorProcess(accountId, 'login'); telemetry.stage('检查登录与比特浏览器');
+const forwarded = args.slice(1).filter(arg => !['--check-only', '--check-collection', '--follower-profile', '--keep-browser', '--verify-only'].includes(arg));
+const telemetry = monitorProcess(accountId, verifyOnly ? 'verify' : 'login'); telemetry.stage(verifyOnly ? '打开安全验证窗口' : '检查登录与比特浏览器');
 const locks: string[] = [];
 let client: BitBrowserClient | undefined, binding: BitBinding | undefined;
 let slot: BrowserSlotRelease | undefined, browser: Browser | undefined, context: BrowserContext | undefined, worker: ChildProcess | undefined;
@@ -87,8 +89,8 @@ if (serve) process.once('disconnect', stop);
 try {
   let preferred: BitBinding | undefined;
   let port: number;
-  const headless = bitBrowserHeadless();
-  const checkCommentCrate = !activityOnly && !followOnly && (serve || checkOnly || !forwarded.includes('--followers-only'));
+  const headless = verifyOnly ? false : bitBrowserHeadless();
+  const checkCommentCrate = !verifyOnly && !activityOnly && !followOnly && (serve || checkOnly || !forwarded.includes('--followers-only'));
   const account = sharedPort ? requireActiveAccount(accountId) : await checkBrowserAccount(accountId);
   let username = account.username;
   if (username && !/^[A-Za-z0-9_]{1,15}$/.test(username)) throw new Error('X 用户名无效');
@@ -106,7 +108,7 @@ try {
     context = browser.contexts()[0];
     if (!context) throw new Error('比特窗口没有浏览器上下文');
   } else {
-    pageCircuit.checkStartup();
+    if (!verifyOnly) pageCircuit.checkStartup();
     const cookiePath = await findCookieFile(accountId);
     if (!cookiePath) throw new Error('账号缺少 Cookie 文件');
     const jar = await loadCookieJar(cookiePath);
@@ -121,12 +123,12 @@ try {
         console.log(`${message}。`);
       },
     });
-    pageCircuit.checkStartup();
-    telemetry.stage('检查登录与比特浏览器');
+    if (!verifyOnly) pageCircuit.checkStartup();
+    telemetry.stage(verifyOnly ? '打开安全验证窗口' : '检查登录与比特浏览器');
     preferred = await ensureBitBinding(accountId, resolve('.data'), cookiePath);
     binding = preferred;
     client = new BitBrowserClient(binding.apiUrl);
-    pageCircuit.checkStartup();
+    if (!verifyOnly) pageCircuit.checkStartup();
     const root = resolve('.data/browser-profiles'); await mkdir(root, { recursive: true, mode: 0o700 });
     await lock(resolve(root, `${accountId}.lock`)); await lock(resolve(root, `${accountId}-follow.lock`));
     if (stopping) throw new Error('任务已取消');
@@ -217,6 +219,45 @@ try {
       }
     }
   }
+  if (verifyOnly) {
+    const pages = context.pages();
+    const verifyPage = pages[0] ?? await context.newPage();
+    await verifyPage.goto('https://x.com/home', { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+    await verifyPage.bringToFront().catch(() => {});
+    controller.signal.throwIfAborted();
+    if (process.send && process.connected) {
+      await new Promise<void>((resolveSend, reject) =>
+        process.send!({ verifyReady: true, accountId, windowId: binding!.windowId }, error => error ? reject(error) : resolveSend()));
+    }
+    telemetry.stage('等待人工完成安全验证，完成后请关闭验证窗口', 'waiting');
+    console.log(`${accountLabel} 的安全验证窗口已打开，完成验证后请手动关闭比特浏览器窗口。`);
+    await new Promise<void>(resolveWait => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearInterval(poll);
+        browser?.off('disconnected', done);
+        controller.signal.removeEventListener('abort', done);
+        resolveWait();
+      };
+      const poll = setInterval(() => {
+        if (stopping || !browser?.isConnected() || context?.pages().length === 0) return done();
+        void client?.isOpen(binding!.windowId).then(isOpen => { if (!isOpen) done(); }).catch(() => {});
+      }, 1500);
+      poll.unref?.();
+      if (stopping || !browser?.isConnected()) return done();
+      browser.once('disconnected', done);
+      controller.signal.addEventListener('abort', done, { once: true });
+    });
+    if (stopping) {
+      telemetry.finish('stopped');
+      process.exitCode = 1;
+    } else {
+      telemetry.endStep('completed');
+      console.log('安全验证窗口已关闭，准备自动恢复任务。');
+    }
+  } else {
   const pages = context.pages();
   const startupPage = opened && pages.length === 1 && pages[0].url() === 'about:blank' ? pages[0] : undefined;
   const page = await getTaskPage(context, followOnly ? 'follow' : 'main', startupPage);
@@ -369,6 +410,7 @@ try {
     if (code !== 0) throw new Error(`单轮任务停止，退出码 ${code}`);
     console.log('比特浏览器单轮任务已完成。');
   }
+  }
 } catch (error) {
   console.error(`比特浏览器启动或执行失败：${error instanceof Error ? error.message : String(error)}`);
   if (error instanceof BrowserAccountSuspendedError) telemetry.finish('suspended');
@@ -384,14 +426,20 @@ finally {
     await releaseTask?.();
   }
   if (opened && client && binding) {
-    if (windowReady && context) try { await saveBitWindowAccount(context, binding.windowId, accountId); } catch (error) { console.error(`保存 exporter 历史失败：${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; }
-    try { await closeBitBrowserWindow(client, binding.windowId, browser); }
-    catch (error) { console.error(error.message); process.exitCode = 1; }
+    const stillConnected = Boolean(browser?.isConnected());
+    if (windowReady && context && (!verifyOnly || stillConnected)) {
+      try { await saveBitWindowAccount(context, binding.windowId, accountId); }
+      catch (error) { console.error(`保存 exporter 历史失败：${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; }
+    }
+    if (!verifyOnly || stillConnected || await client.isOpen(binding.windowId).catch(() => false)) {
+      try { await closeBitBrowserWindow(client, binding.windowId, browser); }
+      catch (error) { console.error(error.message); process.exitCode = 1; }
+    }
   }
   try { await windowLease?.release(); }
   finally {
     for (const path of locks.reverse()) await unlink(path).catch(() => {});
     slot?.();
   }
-  if (serve && process.connected) process.disconnect?.();
+  if ((serve || verifyOnly) && process.connected) process.disconnect?.();
 }

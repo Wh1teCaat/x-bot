@@ -17,7 +17,7 @@ test('console expands account logs, preserves expansion on refresh, filters and 
   const bob = { ...alice, id: '2', username: 'bob', name: '<img src=x onerror="window.injected=true">', status: 'interrupted', light: 'waiting', displayStatus: 'interrupted', sessions: [], stats: { ...alice.stats, following: 52, mutual: 12, queued: 0 }, checkpoints: [], nextFollowAt: null };
   const fixture = { generatedAt: now, accounts: [alice, bob], logs: [], steps: [], nextBefore: null };
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message));
-  let fail = false, starts = 0, batchStarts = 0, deletes = 0;
+  let fail = false, starts = 0, batchStarts = 0, deletes = 0, verifies = 0;
   await page.route('http://console.test/**', async route => {
     const url = new URL(route.request().url());
     if (url.pathname === '/console') return route.fulfill({ contentType: 'text/html', body: readFileSync(new URL('../src/console.html', import.meta.url), 'utf8') });
@@ -41,6 +41,11 @@ test('console expands account logs, preserves expansion on refresh, filters and 
       assert.deepEqual(route.request().postDataJSON(), { target: '@fashion', confirm: true });
       starts++;
       return route.fulfill({ status: 202, json: { message: '长 loop 已启动' } });
+    }
+    if (url.pathname === '/api/console/1/verify' && route.request().method() === 'POST') {
+      verifies++;
+      Object.assign(alice, { needsVerification: false, verifying: true, light: 'waiting', displayStatus: 'verifying' });
+      return route.fulfill({ json: { message: '已打开安全验证窗口，请在比特浏览器完成验证后手动关闭窗口，关闭后将自动恢复运行' } });
     }
     if (url.pathname === '/api/console/2' && route.request().method() === 'DELETE') {
       deletes++;
@@ -70,6 +75,18 @@ test('console expands account logs, preserves expansion on refresh, filters and 
     Object.assign(alice, { light: 'running', displayStatus: 'running' });
     await page.locator('#refresh').click();
     await aliceCard.locator('.account-light.running').waitFor();
+    assert.equal(await aliceCard.locator('button[data-action="verify"]').count(), 0);
+    Object.assign(alice, { needsVerification: true, verifying: false, light: 'waiting', displayStatus: 'verification' });
+    await page.locator('#refresh').click();
+    await aliceCard.locator('.badge.verification').waitFor();
+    await aliceCard.locator('summary button[data-action="verify"]').click();
+    await aliceCard.locator('.badge.verifying').waitFor();
+    assert.equal(verifies, 1);
+    assert.equal(await aliceCard.getAttribute('open'), null, '点击摘要里的安全验证按钮不展开卡片');
+    Object.assign(alice, { needsVerification: false, verifying: false, light: 'running', displayStatus: 'running' });
+    await page.locator('#refresh').click();
+    await aliceCard.locator('.account-light.running').waitFor();
+    assert.equal(await aliceCard.locator('button[data-action="verify"]').count(), 0);
     await page.locator('#settings-open').click();
     await page.locator('input[name="MIRROR_INTERVAL_MS"]').fill('90000');
     await page.locator('#settings-save').click();

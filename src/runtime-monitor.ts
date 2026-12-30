@@ -29,6 +29,7 @@ export class RuntimeMonitor {
       CREATE TABLE IF NOT EXISTS runtime_logs(id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,account TEXT NOT NULL,step_id INTEGER,level TEXT NOT NULL,message TEXT NOT NULL,created_at INTEGER NOT NULL,elapsed_ms INTEGER);
       CREATE INDEX IF NOT EXISTS runtime_logs_account ON runtime_logs(account,id);
       CREATE INDEX IF NOT EXISTS runtime_steps_account ON runtime_steps(account,id);
+      CREATE INDEX IF NOT EXISTS runtime_steps_session ON runtime_steps(session_id,id);
       CREATE INDEX IF NOT EXISTS runtime_sessions_account ON runtime_sessions(account,updated_at);`);
     this.db.prepare('INSERT INTO runtime_sessions VALUES (?,?,?,?,?,?,?,NULL)').run(this.id, account, worker, process.pid, 'running', now(), now());
   }
